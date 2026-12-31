@@ -942,7 +942,49 @@ def meter_html(label, value, lo_label, hi_label):
     </div>"""
 
 
-def hero_card_html(axes, code, archetype, gm1, gm2, traits):
+# Shared by the full report and the standalone card on shared links.
+CARD_CSS = f"""  .hero{{background:linear-gradient(160deg,#161a24 0%,{PANEL} 55%,#10131a 100%);
+         border:1px solid #2a3142;border-radius:18px;padding:28px 28px 22px;margin-bottom:28px;
+         box-shadow:0 12px 40px rgba(0,0,0,0.35);}}
+  .hero-kicker{{color:{MUTED};text-transform:uppercase;letter-spacing:1.4px;font-size:11px;margin-bottom:8px;}}
+  .hero-player{{font-size:20px;font-weight:600;color:{INK};margin-bottom:4px;overflow-wrap:anywhere;}}
+  .hero-name{{font-size:42px;font-weight:700;color:{GOLD};letter-spacing:-0.8px;line-height:1.1;}}
+  .hero-code{{display:inline-block;margin-top:10px;padding:6px 12px;border:1px solid {GOLD};
+              border-radius:8px;color:{GOLD};font-weight:600;letter-spacing:3px;font-size:18px;}}
+  .gm-box{{margin-top:22px;padding-top:18px;border-top:1px solid #242a38;}}
+  .gm-label{{color:{MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.8px;}}
+  .gm-main{{font-size:26px;font-weight:600;margin-top:4px;}}
+  .gm-sub{{color:{MUTED};margin-top:4px;}}
+  .gm-note{{color:{MUTED};font-size:12px;margin-top:8px;font-style:italic;}}
+  .traits{{display:grid;grid-template-columns:1fr;gap:10px;margin-top:22px;}}
+  .trait{{background:rgba(11,13,17,0.45);border:1px solid #1e2330;border-radius:10px;padding:12px 14px;}}
+  .trait-t{{font-weight:600;color:{INK};}}
+  .trait-d{{color:{MUTED};font-size:13px;margin-top:3px;}}
+  .meters{{display:grid;grid-template-columns:1fr 1fr;gap:14px 22px;margin-top:22px;}}
+  .meter-top{{display:flex;justify-content:space-between;font-size:12px;color:{MUTED};margin-bottom:4px;}}
+  .meter-val{{color:{GOLD};font-weight:600;}}
+  .meter-track{{height:8px;background:#1e2330;border-radius:99px;overflow:hidden;}}
+  .meter-fill{{height:100%;background:linear-gradient(90deg,#6a4a1e,{GOLD});border-radius:99px;}}
+  .meter-ends{{display:flex;justify-content:space-between;font-size:10px;color:#5b6172;margin-top:3px;}}
+  @media(max-width:820px){{
+    .meters{{grid-template-columns:1fr;}}
+    .hero-name{{font-size:32px;}}
+  }}
+"""
+
+
+def player_label(df):
+    """Usernames for the card: 'a', 'a and b', or 'a and 3 more'."""
+    names = {}
+    for name in df["account"].astype(str):
+        names.setdefault(name.lower(), name)
+    names = list(names.values())
+    if len(names) > 2:
+        return f"{names[0]} and {len(names) - 1} more"
+    return " and ".join(names)
+
+
+def hero_card_html(axes, code, archetype, gm1, gm2, traits, player):
     meters = "".join([
         meter_html("Aggression", axes["aggression"], "Defender", "Attacker"),
         meter_html("Tactics vs Strategy", axes["tactics"], "Strategist", "Tactician"),
@@ -959,6 +1001,7 @@ def hero_card_html(axes, code, archetype, gm1, gm2, traits):
     return f"""
     <section class="hero">
       <div class="hero-kicker">Chess personality card</div>
+      <div class="hero-player">{esc(player)}</div>
       <div class="hero-name">{esc(archetype)}</div>
       <div class="hero-code">{esc(code)}</div>
       <div class="gm-box">
@@ -989,7 +1032,7 @@ def stat_cards(df):
         ("games analyzed", f"{n:,}"),
         ("win / draw / loss", f"{wins:,} / {draws:,} / {losses:,}"),
         ("overall win rate", f"{wins / n * 100:.1f}%" if n else "-"),
-        ("peak rating", f"{peak}"),
+        ("peak rating in these games", f"{peak}"),
         ("accounts", f"{accts} across {plats} site(s)"),
         ("span", span or "-"),
     ]
@@ -1110,10 +1153,8 @@ def _div(fig, include_plotlyjs=False):
     )
 
 
-def assemble_html(df, activity, captures, stats, axes, code, archetype, gm1, gm2, traits,
-                  embed_plotly=False):
+def assemble_html(df, activity, captures, stats, hero, embed_plotly=False):
     cards = stat_cards(df)
-    hero = hero_card_html(axes, code, archetype, gm1, gm2, traits)
     weapons, nemeses = fig_weapons_nemeses(df)
     figs = [
         fig_board(
@@ -1165,6 +1206,9 @@ def assemble_html(df, activity, captures, stats, axes, code, archetype, gm1, gm2
     today = date.today().strftime("%b %d, %Y")
     footer = f"Generated {today} from {n:,} games across {accts} accounts on {plats} sites."
 
+    noun = "game" if n == 1 else "games"
+    tagline = f"Your latest {n:,} public {noun}, turned into one picture."
+
     plotly_tag = (
         "" if embed_plotly
         else '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>\n'
@@ -1179,29 +1223,7 @@ def assemble_html(df, activity, captures, stats, axes, code, archetype, gm1, gm2
   .wrap{{max-width:1100px;margin:0 auto;}}
   h1{{font-size:34px;margin:0 0 4px;letter-spacing:-0.5px;}}
   .sub{{color:{MUTED};margin:0 0 28px;font-size:15px;}}
-  .hero{{background:linear-gradient(160deg,#161a24 0%,{PANEL} 55%,#10131a 100%);
-         border:1px solid #2a3142;border-radius:18px;padding:28px 28px 22px;margin-bottom:28px;
-         box-shadow:0 12px 40px rgba(0,0,0,0.35);}}
-  .hero-kicker{{color:{MUTED};text-transform:uppercase;letter-spacing:1.4px;font-size:11px;margin-bottom:8px;}}
-  .hero-name{{font-size:42px;font-weight:700;color:{GOLD};letter-spacing:-0.8px;line-height:1.1;}}
-  .hero-code{{display:inline-block;margin-top:10px;padding:6px 12px;border:1px solid {GOLD};
-              border-radius:8px;color:{GOLD};font-weight:600;letter-spacing:3px;font-size:18px;}}
-  .gm-box{{margin-top:22px;padding-top:18px;border-top:1px solid #242a38;}}
-  .gm-label{{color:{MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.8px;}}
-  .gm-main{{font-size:26px;font-weight:600;margin-top:4px;}}
-  .gm-sub{{color:{MUTED};margin-top:4px;}}
-  .gm-note{{color:{MUTED};font-size:12px;margin-top:8px;font-style:italic;}}
-  .traits{{display:grid;grid-template-columns:1fr;gap:10px;margin-top:22px;}}
-  .trait{{background:rgba(11,13,17,0.45);border:1px solid #1e2330;border-radius:10px;padding:12px 14px;}}
-  .trait-t{{font-weight:600;color:{INK};}}
-  .trait-d{{color:{MUTED};font-size:13px;margin-top:3px;}}
-  .meters{{display:grid;grid-template-columns:1fr 1fr;gap:14px 22px;margin-top:22px;}}
-  .meter-top{{display:flex;justify-content:space-between;font-size:12px;color:{MUTED};margin-bottom:4px;}}
-  .meter-val{{color:{GOLD};font-weight:600;}}
-  .meter-track{{height:8px;background:#1e2330;border-radius:99px;overflow:hidden;}}
-  .meter-fill{{height:100%;background:linear-gradient(90deg,#6a4a1e,{GOLD});border-radius:99px;}}
-  .meter-ends{{display:flex;justify-content:space-between;font-size:10px;color:#5b6172;margin-top:3px;}}
-  .cards{{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:28px;}}
+{CARD_CSS}  .cards{{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:28px;}}
   .cards.fun{{grid-template-columns:repeat(3,1fr);}}
   .card{{background:{PANEL};border:1px solid #1e2330;border-radius:14px;padding:18px 20px;}}
   .card .val{{font-size:26px;font-weight:600;color:{GOLD};}}
@@ -1220,47 +1242,43 @@ def assemble_html(df, activity, captures, stats, axes, code, archetype, gm1, gm2
   .grid2 > .panel{{min-width:0;}}
   .footer{{color:{MUTED};font-size:13px;margin-top:12px;text-align:center;}}
   @media(max-width:820px){{
-    .grid2,.meters,.cards,.cards.fun{{grid-template-columns:1fr;}}
-    .hero-name{{font-size:32px;}}
+    .grid2,.cards,.cards.fun{{grid-template-columns:1fr;}}
     body{{padding:20px 14px 48px;}}
   }}
 </style></head><body><div class="wrap">
   <h1>Chess Signature</h1>
-  <p class="sub">Your public games, turned into one picture.</p>
+  <p class="sub">{esc(tagline)}</p>
   {body}
   <p class="footer">{esc(footer)}</p>
 </div></body></html>"""
 
 
+def _analyze(games):
+    """One board walk. Returns the shared assemble_html args, card included."""
+    if not games:
+        raise ValueError("No games to render.")
+    df, activity, captures, stats = build_frame(games)
+    axes = compute_axes(df, stats)
+    code, archetype, _ = personality_from_axes(axes)
+    gm1, gm2 = match_gm(axes, df)
+    traits = trait_lines(df, axes, stats)
+    hero = hero_card_html(axes, code, archetype, gm1, gm2, traits, player_label(df))
+    return df, activity, captures, stats, hero
+
+
 def build_html(games, embed_plotly=False):
     """Build the full chess signature HTML string from a list of game records."""
-    if not games:
-        raise ValueError("No games to render.")
-    df, activity, captures, stats = build_frame(games)
-    axes = compute_axes(df, stats)
-    code, archetype, _ = personality_from_axes(axes)
-    gm1, gm2 = match_gm(axes, df)
-    traits = trait_lines(df, axes, stats)
-    return assemble_html(
-        df, activity, captures, stats, axes, code, archetype, gm1, gm2, traits,
-        embed_plotly=embed_plotly,
-    )
+    return assemble_html(*_analyze(games), embed_plotly=embed_plotly)
 
 
-def build_html_pair(games):
-    """One board walk, then CDN + offline HTML strings."""
-    if not games:
-        raise ValueError("No games to render.")
-    df, activity, captures, stats = build_frame(games)
-    axes = compute_axes(df, stats)
-    code, archetype, _ = personality_from_axes(axes)
-    gm1, gm2 = match_gm(axes, df)
-    traits = trait_lines(df, axes, stats)
-    args = (df, activity, captures, stats, axes, code, archetype, gm1, gm2, traits)
-    return (
-        assemble_html(*args, embed_plotly=False),
-        assemble_html(*args, embed_plotly=True),
-    )
+def build_reports(games):
+    """One board walk, then card, CDN and offline HTML strings."""
+    args = _analyze(games)
+    return {
+        "card": args[-1],
+        "html": assemble_html(*args, embed_plotly=False),
+        "offline_html": assemble_html(*args, embed_plotly=True),
+    }
 
 
 def main():

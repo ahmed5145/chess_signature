@@ -36,7 +36,7 @@ Style axes are heuristics from your games only. No engine eval, no API keys requ
 3. Click **Generate report**
 4. Download the HTML if you want a file that works offline
 
-Large accounts can take a few minutes. Times in the report are UTC.
+The first report uses the latest 300 games per account. You can load up to 10,000, which can take a few minutes. Times in the report are UTC.
 
 ## Run locally
 

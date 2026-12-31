@@ -3,14 +3,17 @@ Streamlit front-end for Chess Signature.
 Run:  streamlit run app.py
 """
 
+from collections import Counter
+
 import streamlit as st
 import streamlit.components.v1 as components
 
 import report_cache
 from fetch_games import fetch_all
-from make_signature import build_html_pair
+from make_signature import CARD_CSS, build_reports
 
 MAX_ACCOUNTS = 6
+GAME_LIMITS = [300, 1000, 3000, 10000]
 PUBLIC_APP_URL = "https://chess-signature.streamlit.app"
 SHARE_PARAM = "s"
 
@@ -233,6 +236,32 @@ def render_share_panel(url: str, preview_mode: bool = False):
         )
 
 
+def render_card(card: str):
+    st.html(f"<div><style>{CARD_CSS}</style>{card}</div>")
+
+
+def limit_label(n: int) -> str:
+    if n == GAME_LIMITS[0]:
+        return f"Latest {n:,} (fastest)"
+    if n == GAME_LIMITS[-1]:
+        return f"Latest {n:,} (several minutes)"
+    return f"Latest {n:,}"
+
+
+def next_limit(games, max_games):
+    """The next size up, if any account filled the current limit."""
+    counts = Counter((g["platform"], g["account"].lower()) for g in games)
+    bigger = [n for n in GAME_LIMITS if n > max_games]
+    if bigger and max(counts.values(), default=0) >= max_games:
+        return bigger[0]
+    return None
+
+
+def load_more(n: int):
+    st.session_state["max_games"] = n
+    st.session_state["auto_generate"] = True
+
+
 def main():
     st.set_page_config(
         page_title="Chess Signature",
@@ -249,7 +278,8 @@ def main():
         },
     )
     st.markdown(PAGE_CSS, unsafe_allow_html=True)
-    render_hero()
+    # Shared links show the card here, above the form.
+    card_slot = st.empty()
 
     if "report_cache" not in st.session_state:
         st.session_state.report_cache = {}
@@ -276,17 +306,22 @@ def main():
             st.session_state.report_cache[("share", share_id)] = shared
             # Visitors (never generated this id here) get preview chrome.
             preview_mode = share_id not in st.session_state.generated_cids
-            if preview_mode:
-                st.info(
-                    "Preview mode: you are viewing a shared report. "
-                    "Use the form below to generate your own."
-                )
+            if preview_mode and shared.get("card"):
+                with card_slot:
+                    render_card(shared["card"])
         else:
             st.warning(
                 "This share link expired or is not on this server anymore "
                 "(cache lasts about 6 hours, and redeploys clear it). "
                 "Ask them to generate again and resend the link."
             )
+
+    render_hero()
+    if preview_mode:
+        st.info(
+            "The card above is a shared report. Enter a username to make your own, "
+            "or scroll down for the full report."
+        )
 
     chesscom_raw = st.text_input(
         "Chess.com usernames",
@@ -299,18 +334,18 @@ def main():
         help="Optional. Same 6-account cap shared with Chess.com.",
     )
 
+    max_games = st.selectbox(
+        "Games per account",
+        GAME_LIMITS,
+        format_func=limit_label,
+        key="max_games",
+    )
+
     with st.expander("Advanced options"):
         lichess_token = st.text_input(
             "Lichess API token (optional)",
             type="password",
             help="Raises your Lichess rate limit. Create one at lichess.org/account/oauth/token",
-        )
-        lichess_max = st.slider(
-            "Max Lichess games per account",
-            min_value=1000,
-            max_value=10000,
-            value=5000,
-            step=500,
         )
         force_refresh = st.checkbox(
             "Force refresh (ignore server cache)",
@@ -319,8 +354,9 @@ def main():
         )
 
     generate = st.button("Generate report", type="primary")
+    generate = st.session_state.pop("auto_generate", False) or generate
     st.markdown(
-        '<p class="cs-note">Large accounts can take a few minutes on first run. '
+        '<p class="cs-note">The biggest sizes can take a few minutes on first run. '
         "Repeat lookups for the same usernames reuse a server cache for about "
         "6 hours. Share links open that cached report in preview mode. "
         "Times are UTC. Style matches are for fun, not engine strength.</p>",
@@ -338,8 +374,9 @@ def main():
             st.error(f"Cap is {MAX_ACCOUNTS} accounts total. Trim the list and try again.")
             st.stop()
 
-        key = session_key(chesscom, lichess, lichess_token, lichess_max)
-        cid = report_cache.cache_id(chesscom, lichess, lichess_token or "", lichess_max)
+        card_slot.empty()
+        key = session_key(chesscom, lichess, lichess_token, max_games)
+        cid = report_cache.cache_id(chesscom, lichess, lichess_token or "", max_games)
         cached = None if force_refresh else st.session_state.report_cache.get(key)
 
         if cached is None and not force_refresh:
@@ -365,7 +402,8 @@ def main():
                 chesscom,
                 lichess,
                 lichess_token=lichess_token or "",
-                lichess_max=lichess_max,
+                lichess_max=max_games,
+                chesscom_max=max_games,
                 progress=on_progress,
                 cache={"games": [], "chesscom_months_done": {}},
             )
@@ -390,13 +428,7 @@ def main():
                 )
 
             with st.spinner("Building report..."):
-                html, offline_html = build_html_pair(games)
-
-            cached = {
-                "games": games,
-                "html": html,
-                "offline_html": offline_html,
-            }
+                cached = {"games": games, "max_games": max_games, **build_reports(games)}
             st.session_state.report_cache[key] = cached
             report_cache.save_report(cid, cached)
             cache_note = "Fetched fresh and saved to server cache."
@@ -442,7 +474,18 @@ def main():
                 mime="text/html",
                 use_container_width=True,
             )
-        components.html(active["html"], height=14000, scrolling=True)
+        more = None if preview_mode else next_limit(games, active["max_games"])
+        if more:
+            st.button(
+                f"Load up to {more:,} games per account",
+                on_click=load_more,
+                args=(more,),
+                help="Takes longer than the first report.",
+            )
+        html = active["html"]
+        if preview_mode and active.get("card"):
+            html = html.replace(active["card"], "", 1)  # already shown up top
+        components.html(html, height=14000, scrolling=True)
 
     st.markdown(
         '<p class="cs-footer">Open source on GitHub · '
