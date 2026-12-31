@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
+from plotly.offline import get_plotlyjs
 
 CACHE_FILE = "games_cache.json"
 OUT_FILE = "chess_signature.html"
@@ -33,6 +34,8 @@ GREY = "#5b6172"
 
 pio.templates.default = "plotly_dark"
 
+HEADER_RE = re.compile(r'^\[(\w+)\s+"(.*)"\]\s*$', re.M)
+MOVE_RE = re.compile(r"\{([^}]*)\}|(\d+\.+)|(1-0|0-1|1/2-1/2|\*)|(\$\d+)|([^\s{}]+)")
 CLK_RE = re.compile(r"\[%clk\s+(\d+):(\d+):(\d+(?:\.\d+)?)\]")
 FILES = list("abcdefgh")
 PIECE_NAMES = {
@@ -79,6 +82,12 @@ GM_PROFILES = [
     {"name": "Viswanathan Anand", "vec": (70, 75, 80, 50),
      "openings": ["Sicilian Defense", "Ruy Lopez", "Semi-Slav Defense"]},
 ]
+
+# Below this many games the card says the read is a rough one.
+FEW_GAMES = 20
+
+# The page loads Plotly from a CDN. offline_html swaps this tag for the library.
+PLOTLY_TAG = '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>'
 
 OPENING_GM_BUMPS = [
     (["najdorf", "sicilian"], ["Bobby Fischer", "Garry Kasparov"], 12),
@@ -190,8 +199,40 @@ def empty_walk_stats():
     }
 
 
+def fast_pgn(pgn):
+    """
+    Read a plain one-line-of-play PGN without replaying it, which is most of the
+    work in chess.pgn. Returns (headers, sans, clocks), or None if the PGN has
+    variations or line comments and needs the full parser.
+    """
+    headers = dict(HEADER_RE.findall(pgn))
+    movetext = HEADER_RE.sub("", pgn)
+    plain = re.sub(r"\{[^}]*\}", "", movetext)
+    if "(" in plain or ";" in plain or "{" in plain:
+        return None
+    sans, clocks = [], []
+    for comment, _num, _result, _nag, san in MOVE_RE.findall(movetext):
+        if san:
+            sans.append(san.rstrip("!?"))
+            clocks.append(None)
+        elif comment and sans:
+            clocks[-1] = parse_clk_seconds(comment)
+    return headers, sans, clocks
+
+
 def extract_game_data(rec):
     """Return (sans, eco, opening, clocks_in_seconds_or_None, pgn_termination)."""
+    fast = fast_pgn(rec["pgn"]) if rec.get("pgn") else None
+    if fast:
+        headers, sans, clocks = fast
+        opening = headers.get("Opening", "") or rec.get("opening", "")
+        if not opening:
+            opening = family_from_eco_url(headers.get("ECOUrl", ""))
+        if not any(c is not None for c in clocks):
+            clocks = None
+        return (sans, headers.get("ECO", rec.get("eco", "")), opening, clocks,
+                headers.get("Termination", ""))
+
     if rec.get("pgn"):
         game = chess.pgn.read_game(io.StringIO(rec["pgn"]))
         if game is None:
@@ -566,7 +607,7 @@ def trait_lines(df, axes, stats):
 
     if axes["breadth"] >= 60:
         fams = int(df[df["opening"] != "Unknown"]["opening"].nunique())
-        lines.append(("Opening tourist", f"{fams} different opening families in the cache"))
+        lines.append(("Opening tourist", f"{fams} different opening families"))
     else:
         top = df[df["opening"] != "Unknown"]["opening"].value_counts()
         if len(top):
@@ -951,6 +992,7 @@ CARD_CSS = f"""  .hero{{background:linear-gradient(160deg,#161a24 0%,{PANEL} 55%
   .hero-name{{font-size:42px;font-weight:700;color:{GOLD};letter-spacing:-0.8px;line-height:1.1;}}
   .hero-code{{display:inline-block;margin-top:10px;padding:6px 12px;border:1px solid {GOLD};
               border-radius:8px;color:{GOLD};font-weight:600;letter-spacing:3px;font-size:18px;}}
+  .hero-few{{color:{MUTED};font-size:14px;margin-top:10px;}}
   .gm-box{{margin-top:22px;padding-top:18px;border-top:1px solid #242a38;}}
   .gm-label{{color:{MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.8px;}}
   .gm-main{{font-size:26px;font-weight:600;margin-top:4px;}}
@@ -984,7 +1026,11 @@ def player_label(df):
     return " and ".join(names)
 
 
-def hero_card_html(axes, code, archetype, gm1, gm2, traits, player):
+def hero_card_html(axes, code, archetype, gm1, gm2, traits, player, n_games):
+    few = ""
+    if n_games < FEW_GAMES:
+        noun = "game" if n_games == 1 else "games"
+        few = f'<div class="hero-few">Based on only {n_games} {noun}, so take it lightly.</div>'
     meters = "".join([
         meter_html("Aggression", axes["aggression"], "Defender", "Attacker"),
         meter_html("Tactics vs Strategy", axes["tactics"], "Strategist", "Tactician"),
@@ -1004,6 +1050,7 @@ def hero_card_html(axes, code, archetype, gm1, gm2, traits, player):
       <div class="hero-player">{esc(player)}</div>
       <div class="hero-name">{esc(archetype)}</div>
       <div class="hero-code">{esc(code)}</div>
+      {few}
       <div class="gm-box">
         <div class="gm-label">Your GM double</div>
         <div class="gm-main">{esc(gm1["name"])}</div>
@@ -1143,17 +1190,17 @@ def side_stats_html(df, stats):
     """
 
 
-def _div(fig, include_plotlyjs=False):
+def _div(fig):
     if fig is None:
         return ""
     return (
         f'<div class="panel">'
-        f'{pio.to_html(fig, include_plotlyjs=include_plotlyjs, full_html=False, config={"displayModeBar": False})}'
+        f'{pio.to_html(fig, include_plotlyjs=False, full_html=False, config={"displayModeBar": False})}'
         f"</div>"
     )
 
 
-def assemble_html(df, activity, captures, stats, hero, embed_plotly=False):
+def assemble_html(df, activity, captures, stats, hero):
     cards = stat_cards(df)
     weapons, nemeses = fig_weapons_nemeses(df)
     figs = [
@@ -1180,25 +1227,12 @@ def assemble_html(df, activity, captures, stats, hero, embed_plotly=False):
     body += side_stats_html(df, stats)
     body += fun_counters_html(stats)
 
-    # Inline Plotly JS once (first chart) when building an offline file.
-    plotly_pending = "inline" if embed_plotly else False
-
-    def take(fig):
-        nonlocal plotly_pending
-        if fig is None:
-            return ""
-        if plotly_pending == "inline":
-            html = _div(fig, include_plotlyjs="inline")
-            plotly_pending = False
-            return html
-        return _div(fig, include_plotlyjs=False)
-
-    body += '<div class="grid2">' + take(weapons) + take(nemeses) + "</div>"
-    body += '<div class="grid2">' + take(figs[0]) + take(figs[1]) + "</div>"
-    body += take(figs[2])
-    body += take(figs[3])
-    body += '<div class="grid2">' + take(figs[4]) + take(figs[5]) + "</div>"
-    body += '<div class="grid2">' + take(figs[6]) + take(figs[7]) + "</div>"
+    body += '<div class="grid2">' + _div(weapons) + _div(nemeses) + "</div>"
+    body += '<div class="grid2">' + _div(figs[0]) + _div(figs[1]) + "</div>"
+    body += _div(figs[2])
+    body += _div(figs[3])
+    body += '<div class="grid2">' + _div(figs[4]) + _div(figs[5]) + "</div>"
+    body += '<div class="grid2">' + _div(figs[6]) + _div(figs[7]) + "</div>"
 
     n = len(df)
     accts = int(df["account"].nunique())
@@ -1209,15 +1243,11 @@ def assemble_html(df, activity, captures, stats, hero, embed_plotly=False):
     noun = "game" if n == 1 else "games"
     tagline = f"Your latest {n:,} public {noun}, turned into one picture."
 
-    plotly_tag = (
-        "" if embed_plotly
-        else '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>\n'
-    )
-
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chess Signature</title>
-{plotly_tag}<style>
+{PLOTLY_TAG}
+<style>
   body{{background:{BG};color:{INK};font-family:-apple-system,Segoe UI,Roboto,sans-serif;
        margin:0;padding:32px 24px 64px;}}
   .wrap{{max-width:1100px;margin:0 auto;}}
@@ -1262,23 +1292,26 @@ def _analyze(games):
     code, archetype, _ = personality_from_axes(axes)
     gm1, gm2 = match_gm(axes, df)
     traits = trait_lines(df, axes, stats)
-    hero = hero_card_html(axes, code, archetype, gm1, gm2, traits, player_label(df))
+    hero = hero_card_html(axes, code, archetype, gm1, gm2, traits, player_label(df),
+                          len(df))
     return df, activity, captures, stats, hero
+
+
+def offline_html(html):
+    """The same page with Plotly built in, so it opens without a connection."""
+    return html.replace(PLOTLY_TAG, f"<script>{get_plotlyjs()}</script>", 1)
 
 
 def build_html(games, embed_plotly=False):
     """Build the full chess signature HTML string from a list of game records."""
-    return assemble_html(*_analyze(games), embed_plotly=embed_plotly)
+    html = assemble_html(*_analyze(games))
+    return offline_html(html) if embed_plotly else html
 
 
 def build_reports(games):
-    """One board walk, then card, CDN and offline HTML strings."""
+    """One board walk, then the card and the full page."""
     args = _analyze(games)
-    return {
-        "card": args[-1],
-        "html": assemble_html(*args, embed_plotly=False),
-        "offline_html": assemble_html(*args, embed_plotly=True),
-    }
+    return {"card": args[-1], "html": assemble_html(*args)}
 
 
 def main():

@@ -77,13 +77,16 @@ python fetch_games.py
 | `app.py` | Streamlit UI |
 | `fetch_games.py` | Chess.com + Lichess fetch (`fetch_all`) |
 | `make_signature.py` | Report builder (`build_html`) |
+| `report_cache.py` | Saved reports and share links |
+| `turns.py` | Waiting line when many people use the app at once |
 | `requirements.txt` | Dependencies |
 | `.github/workflows/ci.yml` | Import + tiny report smoke test |
 
 ## Notes
 
 - Public APIs only. Chess.com asks for a descriptive User-Agent (included).
-- Lichess token is optional (Advanced panel in the app, or `LICHESS_TOKEN` for CLI).
+- Lichess allows one request at a time, so Lichess downloads share a line.
+- Lichess token is optional (More options in the app, or `LICHESS_TOKEN` for CLI).
 - Cap of 6 accounts per run in the web app to keep free hosting happy.
 
 ## License
