@@ -22,7 +22,7 @@ Paste one or more usernames, wait for the fetch, get a full HTML report you can 
 - Fun counters: captures, castles, promotions, fastest mate, and more
 - Offline HTML download (Plotly bundled)
 
-Style axes are heuristics from your games only. No engine eval, no API keys required for Chess.com.
+Style scores compare your habits with 64 real players. No engine eval, no API keys required for Chess.com.
 
 <p align="center">
   <img src="docs/preview-stats.png" alt="Stats and streaks" width="48%" />
@@ -77,6 +77,7 @@ python fetch_games.py
 | `app.py` | Streamlit UI |
 | `fetch_games.py` | Chess.com + Lichess fetch (`fetch_all`) |
 | `make_signature.py` | Report builder (`build_html`) |
+| `scoring.py` | Types and GM doubles, scored against 64 real players |
 | `report_cache.py` | Saved reports and share links |
 | `turns.py` | Waiting line when many people use the app at once |
 | `requirements.txt` | Dependencies |

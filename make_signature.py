@@ -6,7 +6,6 @@ Opens/writes chess_signature.html -- just double-click it.
 
 import io
 import json
-import math
 import os
 import re
 from collections import Counter
@@ -19,6 +18,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
 from plotly.offline import get_plotlyjs
+
+import scoring
 
 CACHE_FILE = "games_cache.json"
 OUT_FILE = "chess_signature.html"
@@ -54,81 +55,15 @@ PROMO_NAMES = {
 }
 
 FAST_CLASSES = {"bullet", "blitz", "ultrabullet"}
-SLOW_CLASSES = {"rapid", "classical", "correspondence"}
 CHECKMATE_TERMS = {
     "checkmated", "mate", "matein1", "matein2", "matein3",
 }
-
-# GM archetype vectors: aggression, tactics, decisiveness, classical (0-100)
-GM_PROFILES = [
-    {"name": "Mikhail Tal", "vec": (95, 98, 88, 35),
-     "openings": ["Sicilian Defense", "King's Gambit", "Modern Defense"]},
-    {"name": "Garry Kasparov", "vec": (92, 90, 85, 40),
-     "openings": ["Sicilian Defense", "King's Indian Defense", "Nimzo-Indian Defense"]},
-    {"name": "Bobby Fischer", "vec": (88, 85, 90, 55),
-     "openings": ["Sicilian Defense", "Ruy Lopez", "King's Indian Defense"]},
-    {"name": "Paul Morphy", "vec": (90, 95, 92, 70),
-     "openings": ["King's Gambit", "Italian Game", "Evans Gambit"]},
-    {"name": "Magnus Carlsen", "vec": (55, 60, 70, 65),
-     "openings": ["Queen's Pawn Opening", "London System", "Ruy Lopez", "Italian Game"]},
-    {"name": "Anatoly Karpov", "vec": (35, 40, 55, 75),
-     "openings": ["Caro-Kann Defense", "Queen's Gambit Declined", "Ruy Lopez"]},
-    {"name": "Tigran Petrosian", "vec": (25, 35, 45, 70),
-     "openings": ["Caro-Kann Defense", "French Defense", "Queen's Indian Defense"]},
-    {"name": "Jose Capablanca", "vec": (40, 45, 50, 80),
-     "openings": ["Queen's Gambit Declined", "Ruy Lopez", "Orthodox Defense"]},
-    {"name": "Aron Nimzowitsch", "vec": (45, 50, 55, 20),
-     "openings": ["Nimzo-Indian Defense", "French Defense", "English Opening"]},
-    {"name": "Viswanathan Anand", "vec": (70, 75, 80, 50),
-     "openings": ["Sicilian Defense", "Ruy Lopez", "Semi-Slav Defense"]},
-]
 
 # Below this many games the card says the read is a rough one.
 FEW_GAMES = 20
 
 # The page loads Plotly from a CDN. offline_html swaps this tag for the library.
 PLOTLY_TAG = '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>'
-
-OPENING_GM_BUMPS = [
-    (["najdorf", "sicilian"], ["Bobby Fischer", "Garry Kasparov"], 12),
-    (["king's indian", "kings indian"], ["Garry Kasparov", "Bobby Fischer"], 10),
-    (["caro-kann", "caro kann", "french"], ["Tigran Petrosian", "Anatoly Karpov"], 12),
-    (["london", "queen's pawn", "queens pawn"], ["Magnus Carlsen"], 10),
-    (["englund", "king's gambit", "kings gambit", "evans"], ["Paul Morphy", "Mikhail Tal"], 14),
-    (["nimzo", "larsen", "reti", "réti"], ["Aron Nimzowitsch"], 12),
-]
-
-ARCHETYPE_NAMES = {
-    "AT": "The Sacrificer",
-    "AS": "The Strangler",
-    "AP": "The Blitz Bandit",
-    "AM": "The Long Knife",
-    "AX": "The Tourist Assassin",
-    "AZ": "The Sharpshooter",
-    "DT": "The Counterpuncher",
-    "DS": "The Grinder",
-    "DP": "The Sandbag Sprinter",
-    "DM": "The Fortress",
-    "DX": "The Shape-Shifter",
-    "DZ": "The Iron Specialist",
-    "TP": "The Tactic Sprinter",
-    "TM": "The Slow Trapper",
-    "TX": "The Puzzle Hunter",
-    "TZ": "The Sniper",
-    "SP": "The Rapid Architect",
-    "SM": "The Squeeze",
-    "SX": "The Opening Nomad",
-    "SZ": "The One-Line Boss",
-    "PX": "The Speed Explorer",
-    "PZ": "The Pocket Repertoire",
-    "MX": "The Marathon Scout",
-    "MZ": "The Deep Specialist",
-    "AD": "The Balanced Blade",
-    "TS": "The Mixed Calculator",
-    "PM": "The Tempo Mixer",
-    "XZ": "The Curious Specialist",
-}
-
 
 # --------------------------- load + parse ----------------------------------
 def load_games():
@@ -186,6 +121,7 @@ def empty_walk_stats():
         "mates_by_piece": Counter(),
         "mates_delivered": 0,
         "early_queen_games": 0,
+        "early_captures": 0,
         "games_walked": 0,
         "opp_castle_games": 0,
         "opp_castle_opposite": 0,
@@ -303,6 +239,8 @@ def walk_game(sans, user_is_white, clocks_sec, activity, captures_taken, stats,
             if is_capture:
                 user_caps += 1
                 stats["user_captures"] += 1
+                if fullmove <= 12:
+                    stats["early_captures"] += 1
             if is_ep:
                 stats["en_passant"] += 1
             if gives_check:
@@ -407,156 +345,39 @@ def build_frame(games):
 
 
 # ------------------------ personality + GM match ---------------------------
-def clamp01(x):
-    return max(0.0, min(1.0, float(x)))
-
-
 def pct(n, d):
     return (n / d * 100.0) if d else 0.0
 
 
-def shannon_entropy(counts):
-    total = sum(counts)
-    if total <= 0:
-        return 0.0
-    ent = 0.0
-    for c in counts:
-        if c <= 0:
-            continue
-        p = c / total
-        ent -= p * math.log2(p)
-    return ent
+def measure_habits(df, stats):
+    """The values scoring.py compares with other players."""
+    def share(part, whole, table):
+        # Nothing to measure yet counts as typical.
+        return part / whole if whole else scoring.TABLES[table][10]
 
-
-def compute_axes(df, stats):
-    n = len(df)
-    um = max(stats["user_moves"], 1)
-    capture_rate = stats["user_captures"] / um
-    check_rate = stats["user_checks"] / um
-    castle_total = stats["castle_king"] + stats["castle_queen"]
-    qs_share = (stats["castle_queen"] / castle_total) if castle_total else 0.0
-    opp_share = (stats["opp_castle_opposite"] / stats["opp_castle_games"]
-                 if stats["opp_castle_games"] else 0.0)
-    early_q = stats["early_queen_games"] / max(stats["games_walked"], 1)
-
-    aggression = 100 * (
-        0.28 * clamp01(capture_rate / 0.22)
-        + 0.22 * clamp01(check_rate / 0.18)
-        + 0.18 * clamp01(qs_share / 0.35)
-        + 0.16 * clamp01(opp_share / 0.40)
-        + 0.16 * clamp01(early_q / 0.25)
-    )
-
-    wins = df[df["result"] == "win"]
-    mate_share = float(wins["ended_mate"].mean()) if len(wins) else 0.0
-    if len(wins) and stats["mates_delivered"]:
-        mate_share = max(mate_share, stats["mates_delivered"] / len(wins))
-    avg_caps = (float(np.mean(stats["captures_per_game"]))
-                if stats["captures_per_game"] else 0.0)
-    tactics = 100 * (
-        0.55 * clamp01(mate_share / 0.35)
-        + 0.45 * clamp01(avg_caps / 8.0)
-    )
-
-    tc = df["time_class"].astype(str).str.lower()
-    fast_n = int(tc.isin(FAST_CLASSES).sum())
-    slow_n = int(tc.isin(SLOW_CLASSES).sum())
-    pace = 100 * clamp01(fast_n / max(fast_n + slow_n, 1))
-
-    opening_counts = df[df["opening"] != "Unknown"]["opening"].value_counts()
-    ent = shannon_entropy(opening_counts.tolist())
-    max_ent = math.log2(max(min(len(opening_counts), 12), 2))
-    breadth = 100 * clamp01(ent / max_ent) if max_ent else 50.0
-
-    draw_rate = float((df["result"] == "draw").mean()) if n else 0.0
-    decisiveness = 100 * (1.0 - draw_rate)
-    endgame_reach = 100 * (float((df["n_moves"] >= 80).mean()) if n else 0.0)
-
-    classical_keys = (
-        "ruy lopez", "italian", "queen's gambit", "queens gambit",
-        "ortho", "four knights", "scotch", "vienna",
-    )
-    hyper_keys = (
-        "nimzo", "reti", "réti", "king's indian", "kings indian",
-        "english", "modern", "pirc", "alekhine", "larsen", "catalan",
-    )
-    class_n = hyper_n = 0
-    for name, cnt in opening_counts.items():
-        low = str(name).lower()
-        if any(k in low for k in classical_keys):
-            class_n += int(cnt)
-        elif any(k in low for k in hyper_keys):
-            hyper_n += int(cnt)
-    classical = 100 * clamp01(class_n / max(class_n + hyper_n, 1))
-    if class_n + hyper_n == 0:
-        classical = 50.0
-
+    n = max(len(df), 1)
+    wins = int((df["result"] == "win").sum())
+    speeds = df["time_class"].astype(str).str.lower().map(scoring.SPEED).dropna()
+    openings = df.loc[df["opening"] != "Unknown", "opening"].value_counts()
+    known = int(openings.sum())
+    ratings = df["user_rating"].dropna()
     return {
-        "aggression": round(aggression, 1),
-        "tactics": round(tactics, 1),
-        "pace": round(pace, 1),
-        "breadth": round(breadth, 1),
-        "decisiveness": round(decisiveness, 1),
-        "endgame": round(endgame_reach, 1),
-        "classical": round(classical, 1),
+        "opposite": share(stats["opp_castle_opposite"], stats["opp_castle_games"], "opposite"),
+        "early_queen": stats["early_queen_games"] / n,
+        "early_captures": stats["early_captures"] / n,
+        "mates": share(stats["mates_delivered"], wins, "mates"),
+        "repeat_opening": share(int((openings * (openings - 1)).sum()), known * (known - 1),
+                                "repeat_opening"),
+        "long_games": float((df["n_moves"] >= 80).mean()),
+        "slowness": float(speeds.mean()) if len(speeds) else 2.0,
+        "rating": float(ratings.mean()) if len(ratings) else 1300.0,
     }
 
 
-def personality_from_axes(axes):
-    pairs = [
-        ("aggression", "A", "D"),
-        ("tactics", "T", "S"),
-        ("pace", "P", "M"),
-        ("breadth", "X", "Z"),
-    ]
-    letters = []
-    letter_axes = []
-    axis_order = ["aggression", "tactics", "pace", "breadth"]
-    for key, hi, lo in pairs:
-        val = axes[key]
-        letter = hi if val >= 50 else lo
-        letters.append(letter)
-        letter_axes.append((letter, abs(val - 50.0), key))
-
-    code = "".join(letters)
-    ranked = sorted(
-        letter_axes,
-        key=lambda t: (-t[1], axis_order.index(t[2])),
-    )
-    a, b = ranked[0][0], ranked[1][0]
-    name = (
-        ARCHETYPE_NAMES.get(a + b)
-        or ARCHETYPE_NAMES.get(b + a)
-        or "The Unclassified"
-    )
-    return code, name, ranked
-
-
-def match_gm(axes, df):
-    user_vec = np.array([
-        axes["aggression"], axes["tactics"], axes["decisiveness"], axes["classical"]
-    ], dtype=float)
-    bumps = Counter()
-    top_openings = (
-        df[df["opening"] != "Unknown"]["opening"]
-        .value_counts()
-        .head(8)
-        .index
-        .tolist()
-    )
-    joined = " | ".join(str(o).lower() for o in top_openings)
-    for needles, gm_names, weight in OPENING_GM_BUMPS:
-        if any(n in joined for n in needles):
-            for gm in gm_names:
-                bumps[gm] += weight
-
-    scored = []
-    for gm in GM_PROFILES:
-        dist = float(np.linalg.norm(user_vec - np.array(gm["vec"], dtype=float)))
-        dist = max(0.0, dist - bumps.get(gm["name"], 0))
-        scored.append((dist, gm))
-    scored.sort(key=lambda t: t[0])
-    return scored[0][1], scored[1][1]
+def compute_axes(df, stats):
+    axes = scoring.score(measure_habits(df, stats))
+    axes["decisiveness"] = 100 * (1.0 - float((df["result"] == "draw").mean()))
+    return axes
 
 
 def trait_lines(df, axes, stats):
@@ -1053,8 +874,8 @@ def hero_card_html(axes, code, archetype, gm1, gm2, traits, player, n_games):
       {few}
       <div class="gm-box">
         <div class="gm-label">Your GM double</div>
-        <div class="gm-main">{esc(gm1["name"])}</div>
-        <div class="gm-sub">Runner-up: {esc(gm2["name"])}</div>
+        <div class="gm-main">{esc(gm1)}</div>
+        <div class="gm-sub">Runner-up: {esc(gm2)}</div>
         <div class="gm-note">For fun, based on your style and openings, not an engine comparison.</div>
       </div>
       <div class="traits">{trait_html}</div>
@@ -1289,8 +1110,8 @@ def _analyze(games):
         raise ValueError("No games to render.")
     df, activity, captures, stats = build_frame(games)
     axes = compute_axes(df, stats)
-    code, archetype, _ = personality_from_axes(axes)
-    gm1, gm2 = match_gm(axes, df)
+    code, archetype = scoring.player_type(axes)
+    gm1, gm2 = scoring.gm_doubles(axes)[:2]
     traits = trait_lines(df, axes, stats)
     hero = hero_card_html(axes, code, archetype, gm1, gm2, traits, player_label(df),
                           len(df))

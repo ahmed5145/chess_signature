@@ -28,7 +28,7 @@ def cache_id(chesscom, lichess, token: str, max_games: int) -> str:
         # Hash token so the raw secret never appears in filenames.
         "token_fp": hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16],
         "max_games": int(max_games),
-        "v": 3,
+        "v": 4,
     }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]

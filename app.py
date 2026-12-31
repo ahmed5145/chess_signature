@@ -28,11 +28,11 @@ EXAMPLE_CARD = """
 <section class="hero example">
   <div class="hero-kicker">Example card</div>
   <div class="hero-player">JustAcceptDraw</div>
-  <div class="hero-name">The Speed Explorer</div>
-  <div class="hero-code">ATPX</div>
+  <div class="hero-name">The Iron Specialist</div>
+  <div class="hero-code">DZSP</div>
   <div class="gm-box">
     <div class="gm-label">GM double</div>
-    <div class="gm-main">Garry Kasparov</div>
+    <div class="gm-main">Jose Capablanca</div>
   </div>
   <div class="example-facts">49 checkmates in 161 wins. Captures or checks on 34% of moves.</div>
 </section>

@@ -21,7 +21,7 @@ jobs:
 
       - name: Import check
         run: |
-          python -m py_compile app.py fetch_games.py make_signature.py report_cache.py turns.py
+          python -m py_compile app.py fetch_games.py make_signature.py report_cache.py scoring.py turns.py
           python -c "import fetch_games; import make_signature; print('imports ok')"
 
       - name: Tiny report smoke test
@@ -161,4 +161,30 @@ jobs:
           [t.join() for t in visitors]
           assert peak == 1, peak
           print("many visitors ok")
+          PY
+
+      - name: Types differ between players
+        run: |
+          python - <<'PY'
+          from itertools import combinations
+
+          import scoring
+
+          keys = ("rating", "opposite", "early_queen", "early_captures",
+                  "mates", "repeat_opening", "long_games", "slowness")
+          # Three real accounts. The old cutoffs gave all of them the same type.
+          players = {
+              "The Iron Specialist": (1454, 0.1955, 0.1717, 2.03, 0.3043, 0.1498, 0.356, 2),
+              "The Speed Bunker": (2048, 0.1325, 0.1067, 1.83, 0.2813, 0.079, 0.45, 1.43),
+              "The Grinder": (1972, 0.0962, 0.1433, 1.95, 0.2323, 0.0869, 0.503, 1.1533),
+          }
+          for want, values in players.items():
+              code, name = scoring.player_type(scoring.score(dict(zip(keys, values))))
+              assert name == want, (name, want)
+              assert len(set(code)) == 4, code
+          for a, b in combinations(scoring.LETTERS, 2):
+              for x in a[1:]:
+                  for y in b[1:]:
+                      assert x + y in scoring.TYPE_NAMES or y + x in scoring.TYPE_NAMES
+          print("types ok")
           PY
