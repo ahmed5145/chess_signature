@@ -1,10 +1,24 @@
+[server]
+enableStaticServing = true
+
 [theme]
-base = "dark"
-primaryColor = "#b07d2e"
-backgroundColor = "#0b0d11"
-secondaryBackgroundColor = "#13161d"
-textColor = "#e6e6e6"
-font = "sans serif"
+base = "light"
+primaryColor = "#14239B"
+backgroundColor = "#FFC814"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#15120A"
+linkColor = "#14239B"
+borderColor = "#15120A"
+baseRadius = "none"
+buttonRadius = "none"
+font = "Bricolage, sans-serif"
+showWidgetBorder = true
+
+[[theme.fontFaces]]
+family = "Bricolage"
+url = "app/static/bricolage-grotesque.woff2"
+weight = "200 800"
+style = "normal"
 
 [client]
 toolbarMode = "minimal"

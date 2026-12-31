@@ -4,12 +4,15 @@ Run fetch_games.py first, then:  python make_signature.py
 Opens/writes chess_signature.html -- just double-click it.
 """
 
+import base64
 import io
 import json
 import os
 import re
 from collections import Counter
 from datetime import date
+from functools import lru_cache
+from pathlib import Path
 
 import chess
 import chess.pgn
@@ -19,21 +22,27 @@ import plotly.graph_objects as go
 import plotly.io as pio
 from plotly.offline import get_plotlyjs
 
+import card
+import facts
 import scoring
+import signature
 
 CACHE_FILE = "games_cache.json"
 OUT_FILE = "chess_signature.html"
 
-BG = "#0b0d11"
-PANEL = "#13161d"
-GOLD = "#b07d2e"
-INK = "#e6e6e6"
-MUTED = "#8b93a7"
-GREEN = "#4a9d5b"
-RED = "#c0504d"
-GREY = "#5b6172"
+# Same colors as the card.
+BG = card.PAPER
+PANEL = "#ffffff"
+ACCENT = card.INK
+INK = card.TEXT
+MUTED = "#4a4637"
+GRID = "#e6e2d6"
+GREEN = "#1f7a3d"
+RED = "#b3261e"
+GREY = "#8f8a7a"
+FONT = "Bricolage Grotesque, system-ui, sans-serif"
 
-pio.templates.default = "plotly_dark"
+pio.templates.default = "plotly_white"
 
 HEADER_RE = re.compile(r'^\[(\w+)\s+"(.*)"\]\s*$', re.M)
 MOVE_RE = re.compile(r"\{([^}]*)\}|(\d+\.+)|(1-0|0-1|1/2-1/2|\*)|(\$\d+)|([^\s{}]+)")
@@ -63,6 +72,7 @@ CHECKMATE_TERMS = {
 FEW_GAMES = 20
 
 # The page loads Plotly from a CDN. offline_html swaps this tag for the library.
+CARD_SPOT = "<!--card-->"
 PLOTLY_TAG = '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>'
 
 # --------------------------- load + parse ----------------------------------
@@ -116,6 +126,8 @@ def empty_walk_stats():
         "castle_queen": 0,
         "promotions": Counter(),
         "en_passant": 0,
+        "en_passant_chances": 0,
+        "castled_games": 0,
         "piece_moved": Counter(),
         "square_landed": Counter(),
         "mates_by_piece": Counter(),
@@ -130,6 +142,7 @@ def empty_walk_stats():
         "has_any_clock": False,
         "captures_per_game": [],
         "first_moves_white": Counter(),
+        "first_moves": Counter(),
         "longest_game_moves": 0,
         "fastest_mate_win_moves": None,
     }
@@ -224,6 +237,8 @@ def walk_game(sans, user_is_white, clocks_sec, activity, captures_taken, stats,
         is_castle = board.is_castling(move)
         target = move.to_square
         fullmove = board.fullmove_number
+        if is_user and board.ep_square is not None and board.has_legal_en_passant():
+            stats["en_passant_chances"] += 1
 
         if is_user:
             stats["user_moves"] += 1
@@ -274,6 +289,8 @@ def walk_game(sans, user_is_white, clocks_sec, activity, captures_taken, stats,
     stats["captures_per_game"].append(user_caps)
     if early_queen:
         stats["early_queen_games"] += 1
+    if user_castled:
+        stats["castled_games"] += 1
     if user_castled and opp_castled:
         stats["opp_castle_games"] += 1
         if user_castled != opp_castled:
@@ -306,6 +323,8 @@ def build_frame(games):
     captures_taken = np.zeros((8, 8))
     stats = empty_walk_stats()
 
+    drawable = []  # (how good a game is to draw, moves, played white)
+
     for idx, rec in enumerate(games):
         if idx and idx % 2000 == 0:
             print(f"  ...{idx:,}/{len(games):,}")
@@ -319,17 +338,24 @@ def build_frame(games):
             or "checkmate" in str(pgn_term).lower()
             or term == "mate"
         )
-        ended_mate = bool(mate_signal and rec.get("result") == "win")
+        ended_mate = rec.get("result") == "win" and (
+            mate_signal or bool(sans and sans[-1].endswith("#"))
+        )
         n_moves = walk_game(
             sans, user_is_white, clocks, activity, captures_taken, stats,
             "mate" if ended_mate else rec.get("termination"), rec.get("result"),
         )
         if user_is_white and sans:
             first = sans[0].replace("+", "").replace("#", "")
+            stats["first_moves"][first] += 1
             if first in {"e4", "d4", "Nf3", "c4"}:
                 stats["first_moves_white"][first] += 1
             else:
                 stats["first_moves_white"]["other"] += 1
+
+        if n_moves >= 6:
+            rank = 2 if ended_mate else 1 if rec.get("result") == "win" else 0
+            drawable.append((rank, sans[:n_moves], user_is_white))
 
         rec2 = dict(rec)
         rec2["eco"] = eco
@@ -341,6 +367,7 @@ def build_frame(games):
     df = pd.DataFrame(rows)
     df["played_at"] = pd.to_datetime(df["played_at"], utc=True, errors="coerce")
     df["user_rating"] = pd.to_numeric(df["user_rating"], errors="coerce")
+    stats["drawable"] = drawable
     return df, activity, captures_taken, stats
 
 
@@ -380,73 +407,72 @@ def compute_axes(df, stats):
     return axes
 
 
-def trait_lines(df, axes, stats):
-    n = max(len(df), 1)
-    lines = []
-    tc = df["time_class"].astype(str).str.lower()
-    bullet = int((tc == "bullet").sum())
-    blitz = int((tc == "blitz").sum())
-    rapid = int(tc.isin({"rapid", "classical"}).sum())
+def count_facts(df, stats):
+    """The numbers facts.py picks its lines from."""
+    results, white = df["result"], df["color"] == "white"
+    best, worst, _, _ = streak_stats(df)
+    lost_on_time = (results == "loss") & df["termination"].astype(str).str.lower().isin(
+        {"timeout", "outoftime"})
+    return {
+        "games": len(df),
+        "wins": int((results == "win").sum()),
+        "draws": int((results == "draw").sum()),
+        "white": int(white.sum()),
+        "black": int((~white).sum()),
+        "white_wins": int((white & (results == "win")).sum()),
+        "black_wins": int((~white & (results == "win")).sum()),
+        "first_move": (stats["first_moves"].most_common(1) or [("", 0)])[0],
+        "en_passant": stats["en_passant"],
+        "en_passant_chances": stats["en_passant_chances"],
+        "castled": stats["castled_games"],
+        "castled_long": stats["castle_queen"],
+        "early_queen": stats["early_queen_games"],
+        "lost_on_time": int(lost_on_time.sum()),
+        "underpromotions": sum(n for piece, n in stats["promotions"].items() if piece != "queen"),
+        "pawn_mates": stats["mates_by_piece"]["pawn"],
+        "mates": stats["mates_delivered"],
+        "fastest_mate": stats["fastest_mate_win_moves"] or 0,
+        "longest_game": (stats["longest_game_moves"] + 1) // 2,
+        "best_streak": best,
+        "worst_streak": worst,
+        "checks": stats["user_checks"],
+        "moves": stats["user_moves"],
+    }
 
-    if bullet / n >= 0.35:
-        lines.append(("Bullet gunslinger", f"{bullet / n * 100:.0f}% of your games are bullet"))
-    elif blitz / n >= 0.45:
-        lines.append(("Blitz regular", f"{blitz / n * 100:.0f}% of your games are blitz"))
-    elif rapid / n >= 0.40:
-        lines.append((
-            "Longer time control mind",
-            f"{rapid / n * 100:.0f}% of your games are rapid or classical",
-        ))
+
+def choose_line(stats):
+    """
+    (squares, caption) for the signature. A checkmate if there is one, then a
+    win, then any game.
+    """
+    games = stats["drawable"]
+    if not games:
+        return [], "Not enough moves to draw yet"
+    top = max(rank for rank, _, _ in games)
+    lines = [signature.own_squares(sans, white) for rank, sans, white in games if rank == top]
+    line = lines[signature.liveliest(lines)]
+    if top == 2 and len(line) == min(len(x) for x in lines):
+        what = "Their fastest checkmate"
     else:
-        fast = int(tc.isin(FAST_CLASSES).sum())
-        lines.append(("Mixed tempo", f"{fast / n * 100:.0f}% bullet/blitz, the rest slower"))
+        what = ("One of their games", "A win of theirs", "A checkmate they played")[top]
+    return line, f"{what}, drawn in one stroke"
 
-    if axes["aggression"] >= 60:
-        rate = pct(stats["user_captures"] + stats["user_checks"], stats["user_moves"])
-        lines.append(("Hands-on attacker", f"You capture or check on {rate:.0f}% of your moves"))
-    elif axes["aggression"] <= 40:
-        lines.append((
-            "Quiet pressure player",
-            "You keep pieces on the board and poke rather than hack",
-        ))
-    else:
-        lines.append((
-            "Flexible edge",
-            "Aggression sits mid-pack: sharp when it pays, solid when it does not",
-        ))
 
-    if axes["tactics"] >= 60:
-        wins = max(int((df["result"] == "win").sum()), 1)
-        lines.append(("Mate hunter", f"{stats['mates_delivered']} checkmates across {wins} wins"))
-    elif axes["tactics"] <= 40:
-        lines.append((
-            "Endgame leaner",
-            "Wins come more from grind and flag than flashy mates",
-        ))
-    else:
-        lines.append(("Tactics with a plan", "You mix forcing shots with slower builds"))
-
-    if axes["breadth"] >= 60:
-        fams = int(df[df["opening"] != "Unknown"]["opening"].nunique())
-        lines.append(("Opening tourist", f"{fams} different opening families"))
-    else:
-        top = df[df["opening"] != "Unknown"]["opening"].value_counts()
-        if len(top):
-            share = top.iloc[0] / top.sum() * 100
-            lines.append((f"{top.index[0]} loyalist", f"{share:.0f}% of known games start in that family"))
-
-    if axes["endgame"] >= 45:
-        lines.append((
-            "Deep-water sailor",
-            f"{(df['n_moves'] >= 80).mean() * 100:.0f}% of games pass move 40",
-        ))
-    else:
-        lines.append((
-            "Early verdicts",
-            f"Only {(df['n_moves'] >= 80).mean() * 100:.0f}% of games reach move 40",
-        ))
-
-    return lines[:5]
+def make_card(df, stats, axes, code, title):
+    player = player_label(df)
+    about = facts.about(code, scoring.gm_doubles(axes)[0])
+    if len(df) < FEW_GAMES:
+        noun = "game" if len(df) == 1 else "games"
+        about = f"{about.split('. ')[0]}. A first impression, from only {len(df)} {noun}."
+    line, caption = choose_line(stats)
+    return {
+        "player": player,
+        "title": title,
+        "about": about,
+        "facts": facts.pick_facts(player, count_facts(df, stats)),
+        "squares": line,
+        "caption": caption,
+    }
 
 
 # ------------------------------- figures -----------------------------------
@@ -465,7 +491,7 @@ def fig_board(matrix, title, subtitle, colorscale):
         xaxis=dict(showgrid=False, zeroline=False, side="bottom", tickfont=dict(color=MUTED)),
         yaxis=dict(showgrid=False, zeroline=False, scaleanchor="x", tickfont=dict(color=MUTED),
                    constrain="domain"),
-        paper_bgcolor=PANEL, plot_bgcolor=PANEL,
+        paper_bgcolor=PANEL, font=dict(family=FONT), plot_bgcolor=PANEL,
         height=480, margin=dict(l=40, r=20, t=80, b=40),
         autosize=True,
     )
@@ -514,7 +540,7 @@ def fig_openings(df):
     ))
     fig.update_layout(
         title=dict(text="Openings by win rate", font=dict(size=20, color=INK)),
-        paper_bgcolor=PANEL, height=620, margin=dict(l=20, r=20, t=70, b=40),
+        paper_bgcolor=PANEL, font=dict(family=FONT), height=620, margin=dict(l=20, r=20, t=70, b=40),
         autosize=True,
     )
     return fig
@@ -525,7 +551,7 @@ def fig_rating(df):
     if sub.empty:
         return None
     fig = go.Figure()
-    palette = ["#b07d2e", "#4a9d5b", "#5a8fb0", "#a05ab0", "#b05a5a", "#8fb05a"]
+    palette = [ACCENT, "#b3261e", "#1f7a3d", "#a34a00", "#5b5b5b", "#00727a"]
     keys = sub.assign(k=sub["platform"] + " " + sub["time_class"])
     for i, (k, grp) in enumerate(keys.groupby("k")):
         if len(grp) < 20:
@@ -537,10 +563,10 @@ def fig_rating(df):
             line=dict(width=2, color=palette[i % len(palette)]),
         ))
     fig.update_layout(
-        title=dict(text="Rating over time (20-game rolling)", font=dict(size=20, color=INK)),
-        paper_bgcolor=PANEL, plot_bgcolor=PANEL, height=420,
-        xaxis=dict(gridcolor="#20242e", tickfont=dict(color=MUTED)),
-        yaxis=dict(gridcolor="#20242e", tickfont=dict(color=MUTED)),
+        title=dict(text="Rating over time", font=dict(size=20, color=INK)),
+        paper_bgcolor=PANEL, font=dict(family=FONT), plot_bgcolor=PANEL, height=420,
+        xaxis=dict(gridcolor=GRID, tickfont=dict(color=MUTED)),
+        yaxis=dict(gridcolor=GRID, tickfont=dict(color=MUTED)),
         legend=dict(font=dict(color=MUTED), orientation="h", yanchor="bottom", y=1.02),
         margin=dict(l=50, r=40, t=90, b=40),
         autosize=True,
@@ -559,9 +585,9 @@ def fig_results_by_color(df):
     fig.update_layout(
         barmode="stack",
         title=dict(text="Results by color", font=dict(size=18, color=INK)),
-        paper_bgcolor=PANEL, plot_bgcolor=PANEL, height=400,
+        paper_bgcolor=PANEL, font=dict(family=FONT), plot_bgcolor=PANEL, height=400,
         xaxis=dict(tickfont=dict(color=MUTED)),
-        yaxis=dict(gridcolor="#20242e", tickfont=dict(color=MUTED),
+        yaxis=dict(gridcolor=GRID, tickfont=dict(color=MUTED),
                    title=dict(text="games", font=dict(color=MUTED))),
         legend=dict(font=dict(color=MUTED)),
         margin=dict(l=50, r=20, t=70, b=40),
@@ -582,12 +608,12 @@ def fig_time_heatmap(df):
     days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     fig = go.Figure(go.Heatmap(
         z=piv.values, x=[f"{h:02d}" for h in range(24)], y=days,
-        colorscale=[[0, PANEL], [0.5, GOLD], [1, "#f0d090"]], showscale=False,
+        colorscale=[[0, PANEL], [0.5, ACCENT], [1, INK]], showscale=False,
         hovertemplate="%{y} %{x}:00 UTC<br>%{z} games<extra></extra>",
     ))
     fig.update_layout(
-        title=dict(text="When you play (UTC)", font=dict(size=18, color=INK)),
-        paper_bgcolor=PANEL, plot_bgcolor=PANEL, height=400,
+        title=dict(text="When they play (UTC)", font=dict(size=18, color=INK)),
+        paper_bgcolor=PANEL, font=dict(family=FONT), plot_bgcolor=PANEL, height=400,
         xaxis=dict(tickfont=dict(color=MUTED), title=dict(text="hour", font=dict(color=MUTED))),
         yaxis=dict(tickfont=dict(color=MUTED)),
         margin=dict(l=50, r=20, t=70, b=50),
@@ -609,15 +635,15 @@ def fig_winrate_by_hour(df):
     fig = go.Figure(go.Bar(
         x=[f"{h:02d}" for h in range(24)],
         y=wr,
-        marker_color=GOLD,
+        marker_color=ACCENT,
         hovertemplate="hour %{x}:00 UTC<br>win rate %{y:.1f}%<extra></extra>",
     ))
     fig.update_layout(
         title=dict(text="Win rate by hour (UTC)", font=dict(size=18, color=INK)),
-        paper_bgcolor=PANEL, plot_bgcolor=PANEL, height=400,
+        paper_bgcolor=PANEL, font=dict(family=FONT), plot_bgcolor=PANEL, height=400,
         xaxis=dict(tickfont=dict(color=MUTED),
                    title=dict(text="hour (UTC)", font=dict(color=MUTED))),
-        yaxis=dict(gridcolor="#20242e", tickfont=dict(color=MUTED), range=[0, 100],
+        yaxis=dict(gridcolor=GRID, tickfont=dict(color=MUTED), range=[0, 100],
                    title=dict(text="win %", font=dict(color=MUTED))),
         margin=dict(l=50, r=20, t=70, b=50),
         autosize=True,
@@ -631,10 +657,10 @@ def fig_first_moves(stats):
         return None
     order = ["e4", "d4", "Nf3", "c4", "other"]
     color_map = {
-        "e4": GOLD,
-        "d4": "#5a8fb0",
+        "e4": ACCENT,
+        "d4": "#b3261e",
         "Nf3": GREEN,
-        "c4": "#a05ab0",
+        "c4": "#a34a00",
         "other": GREY,
     }
     rows = [(k, int(c[k])) for k in order if c.get(k)]
@@ -657,8 +683,8 @@ def fig_first_moves(stats):
     ))
     fig.update_layout(
         title=dict(text="First move as White", font=dict(size=18, color=INK)),
-        paper_bgcolor=PANEL, plot_bgcolor=PANEL, height=400,
-        xaxis=dict(tickfont=dict(color=MUTED), gridcolor="#20242e",
+        paper_bgcolor=PANEL, font=dict(family=FONT), plot_bgcolor=PANEL, height=400,
+        xaxis=dict(tickfont=dict(color=MUTED), gridcolor=GRID,
                    title=dict(text="games", font=dict(color=MUTED))),
         yaxis=dict(tickfont=dict(color=MUTED)),
         margin=dict(l=60, r=70, t=70, b=40),
@@ -681,7 +707,7 @@ def fig_weapons_nemeses(df, min_games=20):
     g["winrate"] = g["wins"] / g["games"] * 100
     g["label"] = g["opening"] + " (" + g["color"].str.title() + ")"
     top = g.sort_values(["winrate", "games"], ascending=[False, False]).head(5)
-    bot = g.sort_values(["winrate", "games"], ascending=[True, False]).head(5)
+    bot = g.drop(top.index).sort_values(["winrate", "games"], ascending=[True, False]).head(5)
 
     def _bar(frame, title, color):
         if frame.empty:
@@ -695,8 +721,8 @@ def fig_weapons_nemeses(df, min_games=20):
         ))
         fig.update_layout(
             title=dict(text=title, font=dict(size=16, color=INK)),
-            paper_bgcolor=PANEL, plot_bgcolor=PANEL, height=340,
-            xaxis=dict(range=[0, 100], gridcolor="#20242e", tickfont=dict(color=MUTED),
+            paper_bgcolor=PANEL, font=dict(family=FONT), plot_bgcolor=PANEL, height=340,
+            xaxis=dict(range=[0, 100], gridcolor=GRID, tickfont=dict(color=MUTED),
                        title=dict(text="win %", font=dict(color=MUTED))),
             yaxis=dict(tickfont=dict(color=MUTED), automargin=True),
             margin=dict(l=20, r=20, t=60, b=40),
@@ -704,7 +730,7 @@ def fig_weapons_nemeses(df, min_games=20):
         )
         return fig
 
-    return _bar(top, "Best weapons (min 20 games)", GREEN), _bar(bot, "Nemeses (min 20 games)", RED)
+    return _bar(top, "Best openings (20+ games)", GREEN), _bar(bot, "Worst openings (20+ games)", RED)
 
 
 # ------------------------------- extras ------------------------------------
@@ -713,11 +739,10 @@ def color_edge_card(df):
     for color in ("white", "black"):
         sub = df[df["color"] == color]
         rates.append(float((sub["result"] == "win").mean() * 100) if len(sub) else 0.0)
-    delta = rates[0] - rates[1]
-    sign = "+" if delta >= 0 else ""
+    better = "White" if rates[0] >= rates[1] else "Black"
     return (
-        f"You score {sign}{delta:.1f}% as White",
-        f"White win rate {rates[0]:.1f}% vs Black {rates[1]:.1f}%",
+        f"Better as {better}" if rates[0] != rates[1] else "No favorite color",
+        f"Wins {rates[0]:.0f}% as White and {rates[1]:.0f}% as Black",
     )
 
 
@@ -791,49 +816,31 @@ def esc(s):
             .replace('"', "&quot;"))
 
 
-def meter_html(label, value, lo_label, hi_label):
-    v = max(0.0, min(100.0, float(value)))
+def meter_html(value, low, high):
+    v = max(3.0, min(97.0, float(value)))
     return f"""
     <div class="meter">
-      <div class="meter-top">
-        <span>{esc(label)}</span>
-        <span class="meter-val">{v:.0f}</span>
-      </div>
-      <div class="meter-track"><div class="meter-fill" style="width:{v:.1f}%"></div></div>
-      <div class="meter-ends"><span>{esc(lo_label)}</span><span>{esc(hi_label)}</span></div>
+      <div class="ends"><span>{esc(low)}</span><span>{esc(high)}</span></div>
+      <div class="track"><i style="left:{v:.0f}%"></i></div>
     </div>"""
 
 
-# Shared by the full report and the standalone card on shared links.
-CARD_CSS = f"""  .hero{{background:linear-gradient(160deg,#161a24 0%,{PANEL} 55%,#10131a 100%);
-         border:1px solid #2a3142;border-radius:18px;padding:28px 28px 22px;margin-bottom:28px;
-         box-shadow:0 12px 40px rgba(0,0,0,0.35);}}
-  .hero-kicker{{color:{MUTED};text-transform:uppercase;letter-spacing:1.4px;font-size:11px;margin-bottom:8px;}}
-  .hero-player{{font-size:20px;font-weight:600;color:{INK};margin-bottom:4px;overflow-wrap:anywhere;}}
-  .hero-name{{font-size:42px;font-weight:700;color:{GOLD};letter-spacing:-0.8px;line-height:1.1;}}
-  .hero-code{{display:inline-block;margin-top:10px;padding:6px 12px;border:1px solid {GOLD};
-              border-radius:8px;color:{GOLD};font-weight:600;letter-spacing:3px;font-size:18px;}}
-  .hero-few{{color:{MUTED};font-size:14px;margin-top:10px;}}
-  .gm-box{{margin-top:22px;padding-top:18px;border-top:1px solid #242a38;}}
-  .gm-label{{color:{MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.8px;}}
-  .gm-main{{font-size:26px;font-weight:600;margin-top:4px;}}
-  .gm-sub{{color:{MUTED};margin-top:4px;}}
-  .gm-note{{color:{MUTED};font-size:12px;margin-top:8px;font-style:italic;}}
-  .traits{{display:grid;grid-template-columns:1fr;gap:10px;margin-top:22px;}}
-  .trait{{background:rgba(11,13,17,0.45);border:1px solid #1e2330;border-radius:10px;padding:12px 14px;}}
-  .trait-t{{font-weight:600;color:{INK};}}
-  .trait-d{{color:{MUTED};font-size:13px;margin-top:3px;}}
-  .meters{{display:grid;grid-template-columns:1fr 1fr;gap:14px 22px;margin-top:22px;}}
-  .meter-top{{display:flex;justify-content:space-between;font-size:12px;color:{MUTED};margin-bottom:4px;}}
-  .meter-val{{color:{GOLD};font-weight:600;}}
-  .meter-track{{height:8px;background:#1e2330;border-radius:99px;overflow:hidden;}}
-  .meter-fill{{height:100%;background:linear-gradient(90deg,#6a4a1e,{GOLD});border-radius:99px;}}
-  .meter-ends{{display:flex;justify-content:space-between;font-size:10px;color:#5b6172;margin-top:3px;}}
-  @media(max-width:820px){{
-    .meters{{grid-template-columns:1fr;}}
-    .hero-name{{font-size:32px;}}
-  }}
-"""
+def traits_html(axes, code, title, gms):
+    meters = "".join([
+        meter_html(axes["aggression"], "Builds slowly", "Attacks early"),
+        meter_html(axes["tactics"], "Wins without checkmate", "Wins by checkmate"),
+        meter_html(axes["pace"], "Slow games", "Fast games"),
+        meter_html(axes["breadth"], "Few openings", "Many openings"),
+        meter_html(axes["endgame"], "Short games", "Long games"),
+    ])
+    return f"""
+    <section class="panel text-panel">
+      <h2>Why {esc(title)}</h2>
+      <p>Each dot shows where they sit among 64 other players. The middle is typical.</p>
+      <div class="meters">{meters}</div>
+      <p>Their style code is {esc(code)}, strongest habit first. After {esc(gms[0])}, the closest
+      match is {esc(gms[1])}. It's for fun and says nothing about strength.</p>
+    </section>"""
 
 
 def player_label(df):
@@ -847,42 +854,6 @@ def player_label(df):
     return " and ".join(names)
 
 
-def hero_card_html(axes, code, archetype, gm1, gm2, traits, player, n_games):
-    few = ""
-    if n_games < FEW_GAMES:
-        noun = "game" if n_games == 1 else "games"
-        few = f'<div class="hero-few">Based on only {n_games} {noun}, so take it lightly.</div>'
-    meters = "".join([
-        meter_html("Aggression", axes["aggression"], "Defender", "Attacker"),
-        meter_html("Tactics vs Strategy", axes["tactics"], "Strategist", "Tactician"),
-        meter_html("Pace", axes["pace"], "Marathoner", "Sprinter"),
-        meter_html("Breadth", axes["breadth"], "Specialist", "Explorer"),
-        meter_html("Decisiveness", axes["decisiveness"], "Drawer", "Decisive"),
-        meter_html("Endgame reach", axes["endgame"], "Short games", "Deep games"),
-    ])
-    trait_html = "".join(
-        f'<div class="trait"><div class="trait-t">{esc(t)}</div>'
-        f'<div class="trait-d">{esc(d)}</div></div>'
-        for t, d in traits
-    )
-    return f"""
-    <section class="hero">
-      <div class="hero-kicker">Chess personality card</div>
-      <div class="hero-player">{esc(player)}</div>
-      <div class="hero-name">{esc(archetype)}</div>
-      <div class="hero-code">{esc(code)}</div>
-      {few}
-      <div class="gm-box">
-        <div class="gm-label">Your GM double</div>
-        <div class="gm-main">{esc(gm1)}</div>
-        <div class="gm-sub">Runner-up: {esc(gm2)}</div>
-        <div class="gm-note">For fun, based on your style and openings, not an engine comparison.</div>
-      </div>
-      <div class="traits">{trait_html}</div>
-      <div class="meters">{meters}</div>
-    </section>"""
-
-
 def stat_cards(df):
     n = len(df)
     wins = int((df["result"] == "win").sum())
@@ -890,19 +861,18 @@ def stat_cards(df):
     losses = int((df["result"] == "loss").sum())
     peak = int(df["user_rating"].max()) if df["user_rating"].notna().any() else "-"
     accts = int(df["account"].nunique())
-    plats = int(df["platform"].nunique())
     span = ""
     if df["played_at"].notna().any():
         lo = int(df["played_at"].min().year)
         hi = int(df["played_at"].max().year)
-        span = f"{lo}\u2013{hi}"
+        span = f"{lo}\u2013{hi}" if lo != hi else f"{lo}"
     cards = [
-        ("games analyzed", f"{n:,}"),
+        ("games read", f"{n:,}"),
         ("win / draw / loss", f"{wins:,} / {draws:,} / {losses:,}"),
         ("overall win rate", f"{wins / n * 100:.1f}%" if n else "-"),
-        ("peak rating in these games", f"{peak}"),
-        ("accounts", f"{accts} across {plats} site(s)"),
-        ("span", span or "-"),
+        ("highest rating in these games", f"{peak}"),
+        ("accounts", f"{accts}"),
+        ("years", span or "-"),
     ]
     html = '<div class="cards">'
     for label, val in cards:
@@ -915,7 +885,7 @@ def fun_counters_html(stats):
     if castle_n:
         ks = stats["castle_king"] / castle_n * 100
         qs = stats["castle_queen"] / castle_n * 100
-        castle_txt = f"{castle_n:,}  ({ks:.0f}% O-O / {qs:.0f}% O-O-O)"
+        castle_txt = f"{castle_n:,} ({ks:.0f}% short, {qs:.0f}% long)"
     else:
         castle_txt = "0"
     promo = stats["promotions"]
@@ -931,7 +901,7 @@ def fun_counters_html(stats):
     else:
         mate_txt = f"{stats['mates_delivered']:,}"
     fast = stats["fastest_mate_win_moves"]
-    fast_txt = f"{fast} moves" if fast is not None else "-"
+    fast_txt = f"{fast} moves" if fast is not None else "none yet"
 
     items = [
         ("total moves made", f"{stats['user_moves']:,}"),
@@ -941,13 +911,13 @@ def fun_counters_html(stats):
         ("times castled", castle_txt),
         ("promotions", promo_txt),
         ("en passant", f"{stats['en_passant']:,}"),
-        ("longest game", f"{stats['longest_game_moves']} plies"),
-        ("fastest mate win", fast_txt),
+        ("longest game", f"{(stats['longest_game_moves'] + 1) // 2} moves"),
+        ("fastest checkmate", fast_txt),
         ("most-landed square", top_sq_txt),
         ("most-moved piece", top_piece_txt),
         ("checkmates delivered", mate_txt),
     ]
-    html = '<div class="section-title">Fun counters</div><div class="cards fun">'
+    html = '<div class="section-title">Odd counts</div><div class="cards fun">'
     for lab, val in items:
         html += (
             f'<div class="card"><div class="val small">{esc(val)}</div>'
@@ -964,25 +934,24 @@ def side_stats_html(df, stats):
     elif cur_kind == "loss":
         cur_txt = f"{cur_n}-game loss streak"
     else:
-        cur_txt = "draw (streak reset)"
+        cur_txt = "None, the last game was a draw"
     jumps = rating_jumps(df)
-    jumps_html = "".join(f"<li>{esc(j)}</li>" for j in jumps) if jumps else "<li>n/a</li>"
+    jumps_html = "".join(f"<li>{esc(j)}</li>" for j in jumps) if jumps else "<li>None in these games</li>"
 
     if stats["has_any_clock"] and stats["scramble_games"]:
         scr = pct(stats["scramble_wins"], stats["scramble_games"])
         scramble_txt = (
-            f"{scr:.1f}% win rate when your clock dipped under 20s "
-            f"({stats['scramble_games']:,} games)"
+            f"Wins {scr:.0f}% of games after dropping under 20 seconds"
         )
     elif stats["has_any_clock"]:
-        scramble_txt = "clock data present, but no sub-20s moments found"
+        scramble_txt = "Never dropped under 20 seconds in these games."
     else:
-        scramble_txt = "n/a (no clock data in cache yet)"
+        scramble_txt = "No clock times in these games."
 
     return f"""
     <div class="grid2">
       <div class="panel text-panel">
-        <div class="panel-h">Color edge</div>
+        <div class="panel-h">White or Black</div>
         <div class="big">{esc(edge_t)}</div>
         <div class="muted">{esc(edge_d)}</div>
       </div>
@@ -999,13 +968,13 @@ def side_stats_html(df, stats):
     <div class="grid2">
       <div class="panel text-panel">
         <div class="panel-h">Biggest rating jumps</div>
-        <div class="muted">Best improving calendar month per time class</div>
+        <div class="muted">Best month at each speed</div>
         <ul class="clean">{jumps_html}</ul>
       </div>
       <div class="panel text-panel">
-        <div class="panel-h">Time-scramble win rate</div>
+        <div class="panel-h">Low on time</div>
         <div class="big" style="font-size:22px">{esc(scramble_txt)}</div>
-        <div class="muted">Chess.com clocks come from PGN. Lichess needs a refresh with clocks=true.</div>
+        <div class="muted">{f"{stats['scramble_games']:,} games" if stats["scramble_games"] else ""}</div>
       </div>
     </div>
     """
@@ -1021,19 +990,19 @@ def _div(fig):
     )
 
 
-def assemble_html(df, activity, captures, stats, hero):
+def assemble_html(df, activity, captures, stats, intro):
     cards = stat_cards(df)
     weapons, nemeses = fig_weapons_nemeses(df)
     figs = [
         fig_board(
-            activity, "Where your pieces live",
-            "landing squares from your side",
-            [[0, PANEL], [0.4, "#3a4a6a"], [1, "#7fb0ff"]],
+            activity, "Where the pieces land",
+            "seen from the player's side",
+            [[0, PANEL], [1, ACCENT]],
         ),
         fig_board(
-            captures, "Where your pieces die",
-            "capture squares from your side",
-            [[0, PANEL], [0.4, "#6a3a3a"], [1, "#ff7f7f"]],
+            captures, "Where the pieces die",
+            "seen from the player's side",
+            [[0, PANEL], [1, RED]],
         ),
         fig_openings(df),
         fig_rating(df),
@@ -1043,7 +1012,7 @@ def assemble_html(df, activity, captures, stats, hero):
         fig_first_moves(stats),
     ]
 
-    body = hero
+    body = intro
     body += cards
     body += side_stats_html(df, stats)
     body += fun_counters_html(stats)
@@ -1056,83 +1025,100 @@ def assemble_html(df, activity, captures, stats, hero):
     body += '<div class="grid2">' + _div(figs[6]) + _div(figs[7]) + "</div>"
 
     n = len(df)
-    accts = int(df["account"].nunique())
-    plats = int(df["platform"].nunique())
-    today = date.today().strftime("%b %d, %Y")
-    footer = f"Generated {today} from {n:,} games across {accts} accounts on {plats} sites."
-
     noun = "game" if n == 1 else "games"
-    tagline = f"Your latest {n:,} public {noun}, turned into one picture."
+    today = date.today().strftime("%B %-d, %Y") if os.name != "nt" else date.today().strftime("%B %d, %Y")
+    title = f"All the numbers from {n:,} {noun}"
 
-    return f"""<!doctype html><html><head><meta charset="utf-8">
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chess Signature</title>
 {PLOTLY_TAG}
 <style>
-  body{{background:{BG};color:{INK};font-family:-apple-system,Segoe UI,Roboto,sans-serif;
-       margin:0;padding:32px 24px 64px;}}
-  .wrap{{max-width:1100px;margin:0 auto;}}
-  h1{{font-size:34px;margin:0 0 4px;letter-spacing:-0.5px;}}
-  .sub{{color:{MUTED};margin:0 0 28px;font-size:15px;}}
-{CARD_CSS}  .cards{{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:28px;}}
-  .cards.fun{{grid-template-columns:repeat(3,1fr);}}
-  .card{{background:{PANEL};border:1px solid #1e2330;border-radius:14px;padding:18px 20px;}}
-  .card .val{{font-size:26px;font-weight:600;color:{GOLD};}}
-  .card .val.small{{font-size:18px;line-height:1.25;}}
-  .card .lab{{font-size:12px;color:{MUTED};text-transform:uppercase;letter-spacing:0.6px;margin-top:4px;}}
-  .panel{{background:{PANEL};border:1px solid #1e2330;border-radius:14px;padding:10px 14px;margin-bottom:22px;overflow:visible;}}
-  .panel .js-plotly-plot,.panel .plotly-graph-div{{max-width:100%;}}
-  .text-panel{{padding:18px 20px;}}
-  .panel-h{{font-size:18px;font-weight:600;margin-bottom:8px;}}
-  .big{{font-size:28px;font-weight:600;color:{GOLD};}}
-  .muted{{color:{MUTED};font-size:13px;}}
-  .section-title{{font-size:20px;font-weight:600;margin:8px 0 14px;}}
-  ul.clean{{margin:10px 0 0;padding-left:18px;color:{INK};}}
-  ul.clean li{{margin:6px 0;}}
-  .grid2{{display:grid;grid-template-columns:1fr 1fr;gap:22px;align-items:start;}}
+  *{{box-sizing:border-box;}}
+  body{{background:{BG};color:{INK};font:16px/1.45 {FONT};margin:0;padding:24px 0 32px;}}
+  .wrap{{max-width:1040px;margin:0 auto;}}
+  h1{{font-size:34px;line-height:1;letter-spacing:-0.03em;margin:0 0 20px;}}
+  h2{{font-size:22px;line-height:1.15;letter-spacing:-0.02em;margin:0 0 8px;}}
+  p{{margin:0 0 12px;max-width:62ch;}}
+  .panel{{background:{PANEL};margin-bottom:16px;padding:12px;overflow:hidden;}}
+  .text-panel{{padding:20px;}}
+  .meters{{display:grid;grid-template-columns:1fr 1fr;gap:18px 32px;margin:18px 0;}}
+  .ends{{display:flex;justify-content:space-between;gap:12px;font-size:15px;}}
+  .track{{position:relative;height:18px;}}
+  .track:before{{content:"";position:absolute;left:0;right:0;top:8px;height:2px;background:{INK};}}
+  .track i{{position:absolute;top:0;width:18px;height:18px;margin-left:-9px;border-radius:50%;background:{ACCENT};}}
+  .cards{{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;margin-bottom:16px;}}
+  .card{{background:{PANEL};padding:16px 20px;}}
+  .card .val{{font-size:26px;font-weight:700;color:{ACCENT};line-height:1.15;overflow-wrap:anywhere;}}
+  .card .val.small{{font-size:19px;}}
+  .card .lab{{font-size:15px;color:{MUTED};margin-top:4px;}}
+  .big{{font-size:24px;font-weight:700;color:{ACCENT};line-height:1.2;}}
+  .panel-h{{font-size:19px;font-weight:700;margin-bottom:8px;}}
+  .muted{{color:{MUTED};}}
+  .section-title{{font-size:24px;font-weight:700;letter-spacing:-0.02em;margin:24px 0 12px;}}
+  ul.clean{{margin:10px 0 0;padding-left:18px;}}
+  .grid2{{display:grid;grid-template-columns:1fr 1fr;gap:0 16px;align-items:start;}}
   .grid2 > .panel{{min-width:0;}}
-  .footer{{color:{MUTED};font-size:13px;margin-top:12px;text-align:center;}}
-  @media(max-width:820px){{
-    .grid2,.cards,.cards.fun{{grid-template-columns:1fr;}}
-    body{{padding:20px 14px 48px;}}
-  }}
+  .report-card{{display:block;width:100%;max-width:480px;margin:0 0 28px;}}
+  @media(max-width:760px){{.grid2,.meters{{grid-template-columns:minmax(0,1fr);}}.cards{{grid-template-columns:1fr 1fr;}}}}
 </style></head><body><div class="wrap">
-  <h1>Chess Signature</h1>
-  <p class="sub">{esc(tagline)}</p>
+  {CARD_SPOT}
+  <h1>{esc(title)}</h1>
   {body}
-  <p class="footer">{esc(footer)}</p>
+  <p>Made on {today}. Times are UTC.</p>
 </div></body></html>"""
 
 
 def _analyze(games):
-    """One board walk. Returns the shared assemble_html args, card included."""
+    """One board walk. Returns the assemble_html args and the card."""
     if not games:
         raise ValueError("No games to render.")
     df, activity, captures, stats = build_frame(games)
     axes = compute_axes(df, stats)
-    code, archetype = scoring.player_type(axes)
-    gm1, gm2 = scoring.gm_doubles(axes)[:2]
-    traits = trait_lines(df, axes, stats)
-    hero = hero_card_html(axes, code, archetype, gm1, gm2, traits, player_label(df),
-                          len(df))
-    return df, activity, captures, stats, hero
+    code, title = scoring.player_type(axes)
+    intro = traits_html(axes, code, title, scoring.gm_doubles(axes))
+    return (df, activity, captures, stats, intro), make_card(df, stats, axes, code, title)
 
 
-def offline_html(html):
-    """The same page with Plotly built in, so it opens without a connection."""
+@lru_cache(maxsize=1)
+def _font_css():
+    data = base64.b64encode((Path(__file__).resolve().parent / "static/bricolage-grotesque.woff2").read_bytes()).decode()
+    return ('<style>@font-face{font-family:"Bricolage Grotesque";font-weight:200 800;'
+            f"src:url(data:font/woff2;base64,{data})}}</style>")
+
+
+def with_font(html):
+    """Adds the font on the way out, so saved reports stay small."""
+    return html.replace("</head>", _font_css() + "</head>", 1)
+
+
+def offline_html(html, card_png=None):
+    """The same page with Plotly, the font and the card built in, so it opens offline."""
+    html = with_font(html)
+    if card_png:
+        data = base64.b64encode(card_png).decode()
+        html = html.replace(CARD_SPOT, f'<img class="report-card" alt="" src="data:image/png;base64,{data}">', 1)
     return html.replace(PLOTLY_TAG, f"<script>{get_plotlyjs()}</script>", 1)
-
-
-def build_html(games, embed_plotly=False):
-    """Build the full chess signature HTML string from a list of game records."""
-    html = assemble_html(*_analyze(games))
-    return offline_html(html) if embed_plotly else html
 
 
 def build_reports(games):
     """One board walk, then the card and the full page."""
-    args = _analyze(games)
-    return {"card": args[-1], "html": assemble_html(*args)}
+    args, details = _analyze(games)
+    return {
+        "card": card.draw_card(details),
+        "alt": card.alt_text(details),
+        "player": details["player"],
+        "title": details["title"],
+        "html": assemble_html(*args),
+    }
+
+
+def build_html(games, embed_plotly=False):
+    """The full page as one HTML string, card included."""
+    report = build_reports(games)
+    html = offline_html(report["html"], report["card"])
+    return html if embed_plotly else html.replace(
+        f"<script>{get_plotlyjs()}</script>", PLOTLY_TAG, 1)
 
 
 def main():
@@ -1147,11 +1133,6 @@ def main():
         print("WARNING: replacement character U+FFFD found in output")
     else:
         print("UTF-8 check ok (no U+FFFD)")
-    # Light sanity: personality card present
-    if "Chess personality card" in html:
-        print("Personality card: ok")
-    if "\u2013" in html:
-        print("SPAN en dash: ok")
     print(f"Wrote {OUT_FILE}  ->  open it in your browser.")
 
 

@@ -21,7 +21,7 @@ jobs:
 
       - name: Import check
         run: |
-          python -m py_compile app.py fetch_games.py make_signature.py report_cache.py scoring.py turns.py
+          python -m py_compile app.py card.py facts.py fetch_games.py look.py make_signature.py report_cache.py scoring.py signature.py turns.py
           python -c "import fetch_games; import make_signature; print('imports ok')"
 
       - name: Tiny report smoke test
@@ -66,7 +66,7 @@ jobs:
           }]
           html = build_html(sample, embed_plotly=False)
           assert "Chess Signature" in html
-          assert "Chess personality card" in html
+          assert "data:image/png;base64" in html
           assert "\ufffd" not in html
           print(f"smoke ok ({len(html)} chars)")
           PY
@@ -116,7 +116,7 @@ jobs:
           assert opening == "Englund Gambit", opening
           assert clocks and clocks[0] == 178.5 and None not in clocks, clocks
           html = build_html([rec], embed_plotly=False)
-          assert "Chess personality card" in html
+          assert "data:image/png;base64" in html
           print("chess.com game ok")
           PY
 
@@ -134,7 +134,7 @@ jobs:
 
           def save():
               try:
-                  report_cache.save_report("ab" * 16, {"html": "x" * 100000})
+                  report_cache.save_report("ab" * 16, {"card": b"x", "html": "x" * 100000})
               except Exception as e:
                   errors.append(e)
 
@@ -187,4 +187,30 @@ jobs:
                   for y in b[1:]:
                       assert x + y in scoring.TYPE_NAMES or y + x in scoring.TYPE_NAMES
           print("types ok")
+          PY
+
+      - name: Cards for famous and awkward games
+        run: |
+          python - <<'PY'
+          import io
+
+          from PIL import Image
+
+          import card
+          import facts
+          import signature
+
+          facts.check_names()
+          opera = ("e4 e5 Nf3 d6 d4 Bg4 dxe5 Bxf3 Qxf3 dxe5 Bc4 Nf6 Qb3 Qe7 Nc3 c6 Bg5 b5 Nxb5 cxb5 "
+                   "Bxb5+ Nbd7 O-O-O Rd8 Rxd7 Rxd7 Rd1 Qe6 Bxd7+ Nxd7 Qb8+ Nxb8 Rd8#").split()
+          squares = signature.own_squares(opera, True)
+          assert len(squares) == 17, squares
+          long = {"player": "W" * 25, "title": "The Aristocrat Slugger", "caption": "A checkmate they played, drawn in one stroke",
+                  "about": "Keeps opponents guessing and builds slowly. Plays most like Garry Kasparov.",
+                  "facts": ["Opened with something other than e4 or d4 in 1,234 of 5,678 games as White."] * 2}
+          for line in (squares, squares[:4], [(4, 3)], []):
+              png = card.draw_card({**long, "squares": line})
+              image = Image.open(io.BytesIO(png))
+              assert image.size == (1080, 1350) and len(png) < 200_000
+          print("cards ok")
           PY
