@@ -3,6 +3,7 @@ Streamlit front-end for Chess Signature.
 Run:  streamlit run app.py
 """
 
+import re
 from collections import Counter
 
 import streamlit as st
@@ -10,12 +11,40 @@ import streamlit.components.v1 as components
 
 import report_cache
 from fetch_games import fetch_all
-from make_signature import CARD_CSS, build_reports
+from make_signature import CARD_CSS, build_reports, offline_html
+from turns import BUILD_LINE
 
 MAX_ACCOUNTS = 6
 GAME_LIMITS = [300, 1000, 3000, 10000]
 PUBLIC_APP_URL = "https://chess-signature.streamlit.app"
 SHARE_PARAM = "s"
+USERNAME_RE = re.compile(r"[A-Za-z0-9_-]{2,30}")
+PROFILE_LINK_RE = re.compile(r"(?:chess\.com/member|lichess\.org/@)/([^/?#\s]+)")
+SITE_NAMES = {"chess.com": "Chess.com", "lichess": "Lichess"}
+
+# A real report from an account that no longer plays, so these stay true.
+EXAMPLE_USER = "JustAcceptDraw"
+EXAMPLE_CARD = """
+<section class="hero example">
+  <div class="hero-kicker">Example card</div>
+  <div class="hero-player">JustAcceptDraw</div>
+  <div class="hero-name">The Speed Explorer</div>
+  <div class="hero-code">ATPX</div>
+  <div class="gm-box">
+    <div class="gm-label">GM double</div>
+    <div class="gm-main">Garry Kasparov</div>
+  </div>
+  <div class="example-facts">49 checkmates in 161 wins. Captures or checks on 34% of moves.</div>
+</section>
+"""
+EXAMPLE_CSS = """
+  .hero.example{padding:18px 20px 16px;margin-bottom:6px;}
+  .example .hero-name{font-size:28px;}
+  .example .hero-code{margin-top:8px;padding:4px 10px;font-size:15px;}
+  .example .gm-box{margin-top:12px;padding-top:12px;}
+  .example .gm-main{font-size:20px;}
+  .example-facts{color:#a0a7b8;font-size:14px;margin-top:10px;}
+"""
 
 PAGE_CSS = """
 <style>
@@ -38,16 +67,9 @@ PAGE_CSS = """
     background: linear-gradient(160deg, #161a24 0%, #13161d 55%, #10131a 100%);
     border: 1px solid #2a3142;
     border-radius: 16px;
-    padding: 1.5rem 1.6rem 1.35rem;
-    margin: 0 0 1.75rem 0;
+    padding: 1.1rem 1.3rem 1rem;
+    margin: 0 0 0.75rem 0;
     box-sizing: border-box;
-  }
-  .cs-kicker {
-    color: #8b93a7;
-    text-transform: uppercase;
-    letter-spacing: 1.2px;
-    font-size: 0.72rem;
-    margin: 0 0 0.45rem 0;
   }
   .cs-title {
     font-size: 2rem;
@@ -63,20 +85,6 @@ PAGE_CSS = """
     margin: 0;
     line-height: 1.45;
     max-width: 40rem;
-  }
-  .cs-pill-row {
-    margin-top: 1rem;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-  }
-  .cs-pill {
-    border: 1px solid #2a3142;
-    color: #c5cad6;
-    border-radius: 999px;
-    padding: 0.22rem 0.7rem;
-    font-size: 0.78rem;
-    background: rgba(11,13,17,0.45);
   }
   .cs-note {
     color: #8b93a7;
@@ -127,11 +135,16 @@ PAGE_CSS = """
 
 
 def parse_usernames(raw: str) -> list[str]:
-    """Trim, drop blanks, dedupe case-insensitively, preserve first spelling."""
+    """
+    Trim, drop blanks, dedupe case-insensitively, preserve first spelling.
+    Accepts @names and pasted profile links too.
+    """
     seen = set()
     out = []
     for part in (raw or "").replace(";", ",").split(","):
         name = part.strip()
+        link = PROFILE_LINK_RE.search(name)
+        name = link.group(1) if link else name.lstrip("@")
         if not name:
             continue
         key = name.lower()
@@ -142,24 +155,39 @@ def parse_usernames(raw: str) -> list[str]:
     return out
 
 
-def empty_accounts(chesscom, lichess, games):
-    """Return labels for requested accounts that contributed zero games."""
-    missing = []
-    for u in chesscom:
-        n = sum(
-            1 for g in games
-            if g.get("platform") == "chess.com" and g.get("account", "").lower() == u.lower()
-        )
-        if n == 0:
-            missing.append(f"chess.com/{u}")
-    for u in lichess:
-        n = sum(
-            1 for g in games
-            if g.get("platform") == "lichess" and g.get("account", "").lower() == u.lower()
-        )
-        if n == 0:
-            missing.append(f"lichess/{u}")
-    return missing
+def account_counts(games):
+    return Counter((g["platform"], g["account"].lower()) for g in games)
+
+
+def explain_accounts(chesscom, lichess, games, problems):
+    """One plain sentence for each account that failed or came up short."""
+    counts = account_counts(games)
+    kinds = {(p, u.lower()): kind for p, u, kind in problems}
+    lines = []
+    accounts = [("chess.com", u) for u in chesscom] + [("lichess", u) for u in lichess]
+    for platform, user in accounts:
+        site = SITE_NAMES[platform]
+        n = counts[(platform, user.lower())]
+        kind = kinds.get((platform, user.lower()))
+        if n and kind:
+            lines.append(
+                f"{site} stopped answering partway through {user}, so this report "
+                f"uses {n:,} of their games. Try again later for the rest."
+            )
+        elif kind == "missing":
+            lines.append(
+                f"Couldn't find {user} on {site}. Check the spelling, and that the "
+                "name is in the right box."
+            )
+        elif kind == "closed":
+            lines.append(f"{user}'s {site} account is closed, so {site} doesn't share its games.")
+        elif kind == "limited":
+            lines.append(f"{site} is busy with other requests. Wait a minute, then try {user} again.")
+        elif kind == "down":
+            lines.append(f"{site} didn't answer. Try {user} again in a minute.")
+        elif not n:
+            lines.append(f"{user} has no standard games on {site} yet. Variants don't count here.")
+    return lines
 
 
 def session_key(chesscom, lichess, token, max_games):
@@ -175,19 +203,10 @@ def render_hero():
     st.markdown(
         """
         <div class="cs-hero">
-          <div class="cs-kicker">Chess analytics</div>
           <div class="cs-title">Chess Signature</div>
           <p class="cs-sub">
-            Public games in. One personality page out. Screenshot it, download it,
-            send it to a friend.
+            Your public games in, your chess personality out. Free, no signup.
           </p>
-          <div class="cs-pill-row">
-            <span class="cs-pill">Personality card</span>
-            <span class="cs-pill">GM double</span>
-            <span class="cs-pill">Board heatmaps</span>
-            <span class="cs-pill">Openings &amp; streaks</span>
-            <span class="cs-pill">Offline HTML</span>
-          </div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -250,9 +269,8 @@ def limit_label(n: int) -> str:
 
 def next_limit(games, max_games):
     """The next size up, if any account filled the current limit."""
-    counts = Counter((g["platform"], g["account"].lower()) for g in games)
     bigger = [n for n in GAME_LIMITS if n > max_games]
-    if bigger and max(counts.values(), default=0) >= max_games:
+    if bigger and max(account_counts(games).values(), default=0) >= max_games:
         return bigger[0]
     return None
 
@@ -260,6 +278,18 @@ def next_limit(games, max_games):
 def load_more(n: int):
     st.session_state["max_games"] = n
     st.session_state["auto_generate"] = True
+
+
+def load_example():
+    st.session_state["chesscom_raw"] = EXAMPLE_USER
+    st.session_state["lichess_raw"] = ""
+    st.session_state["max_games"] = GAME_LIMITS[0]
+    st.session_state["auto_generate"] = True
+
+
+def render_example():
+    st.html(f"<div><style>{CARD_CSS}{EXAMPLE_CSS}</style>{EXAMPLE_CARD}</div>")
+    st.button("See this full report", on_click=load_example)
 
 
 def main():
@@ -322,26 +352,31 @@ def main():
             "The card above is a shared report. Enter a username to make your own, "
             "or scroll down for the full report."
         )
+    example_slot = st.empty()
 
     chesscom_raw = st.text_input(
         "Chess.com usernames",
         placeholder="comma-separated, e.g. Hikaru",
         help="Up to 6 accounts total across both sites.",
+        key="chesscom_raw",
     )
     lichess_raw = st.text_input(
         "Lichess usernames",
         placeholder="comma-separated, e.g. drnykterstein",
         help="Optional. Same 6-account cap shared with Chess.com.",
+        key="lichess_raw",
     )
 
-    max_games = st.selectbox(
-        "Games per account",
-        GAME_LIMITS,
-        format_func=limit_label,
-        key="max_games",
-    )
+    generate = st.button("Generate report", type="primary")
+    generate = st.session_state.pop("auto_generate", False) or generate
 
-    with st.expander("Advanced options"):
+    with st.expander("More options"):
+        max_games = st.selectbox(
+            "Games per account",
+            GAME_LIMITS,
+            format_func=limit_label,
+            key="max_games",
+        )
         lichess_token = st.text_input(
             "Lichess API token (optional)",
             type="password",
@@ -353,13 +388,10 @@ def main():
             help="Bypass the shared server cache and fetch games again.",
         )
 
-    generate = st.button("Generate report", type="primary")
-    generate = st.session_state.pop("auto_generate", False) or generate
     st.markdown(
-        '<p class="cs-note">The biggest sizes can take a few minutes on first run. '
-        "Repeat lookups for the same usernames reuse a server cache for about "
-        "6 hours. Share links open that cached report in preview mode. "
-        "Times are UTC. Style matches are for fun, not engine strength.</p>",
+        '<p class="cs-note">Uses your latest 300 games unless you pick more. Reports are kept for about '
+        "6 hours, share links too. Times are UTC. Style matches are for fun, "
+        "not engine strength.</p>",
         unsafe_allow_html=True,
     )
 
@@ -373,15 +405,24 @@ def main():
         if len(chesscom) + len(lichess) > MAX_ACCOUNTS:
             st.error(f"Cap is {MAX_ACCOUNTS} accounts total. Trim the list and try again.")
             st.stop()
+        odd = [u for u in chesscom + lichess if not USERNAME_RE.fullmatch(u)]
+        if odd:
+            st.error(
+                f"{odd[0][:40]} can't be a username. Use letters, numbers, - and _, "
+                "with commas between names."
+            )
+            st.stop()
 
         card_slot.empty()
         key = session_key(chesscom, lichess, lichess_token, max_games)
         cid = report_cache.cache_id(chesscom, lichess, lichess_token or "", max_games)
         cached = None if force_refresh else st.session_state.report_cache.get(key)
+        if cached is not None and cached.get("partial"):
+            cached = None
 
         if cached is None and not force_refresh:
             disk_hit = report_cache.load_report(cid)
-            if disk_hit is not None:
+            if disk_hit is not None and not disk_hit.get("partial"):
                 cached = disk_hit
                 st.session_state.report_cache[key] = cached
                 cache_note = "Loaded from server cache (shared across sessions, ~6h TTL)."
@@ -390,14 +431,16 @@ def main():
             if force_refresh:
                 report_cache.clear_report(cid)
 
-            progress_bar = st.progress(0, text="Starting fetch...")
-            status_box = st.status("Fetching games...", expanded=True)
+            progress_bar = st.progress(0, text="Starting...")
+            last_frac = 0.0
 
             def on_progress(msg, frac):
-                status_box.write(msg)
+                nonlocal last_frac
                 if frac is not None:
-                    progress_bar.progress(min(max(float(frac), 0.0), 1.0), text=msg)
+                    last_frac = min(max(float(frac), 0.0), 1.0)
+                progress_bar.progress(last_frac, text=msg.strip())
 
+            problems = []
             games = fetch_all(
                 chesscom,
                 lichess,
@@ -406,29 +449,31 @@ def main():
                 chesscom_max=max_games,
                 progress=on_progress,
                 cache={"games": [], "chesscom_months_done": {}},
+                problems=problems,
             )
-            progress_bar.progress(1.0, text="Fetch complete")
-            status_box.update(label="Fetch complete", state="complete", expanded=False)
+            notes = explain_accounts(chesscom, lichess, games, problems)
 
             if not games:
-                missing = empty_accounts(chesscom, lichess, games)
-                named = ", ".join(missing) if missing else "the usernames you entered"
-                st.error(
-                    f"No games found for {named}. "
-                    "Check the spelling, or whether the account is private / has no public games."
-                )
+                progress_bar.empty()
+                st.error("\n\n".join(notes))
                 st.stop()
 
-            missing = empty_accounts(chesscom, lichess, games)
-            if missing:
-                st.warning(
-                    "No games from: "
-                    + ", ".join(missing)
-                    + ". Building the report from the accounts that did return games."
-                )
+            def on_wait(ahead):
+                people = "person" if ahead == 1 else "people"
+                on_progress(f"Games are in. {ahead} {people} ahead of you", 1.0)
 
-            with st.spinner("Building report..."):
-                cached = {"games": games, "max_games": max_games, **build_reports(games)}
+            with BUILD_LINE.turn(on_wait):
+                on_progress("Building your report...", 1.0)
+                reports = build_reports(games)
+            progress_bar.empty()
+
+            cached = {
+                "n_games": len(games),
+                "more": next_limit(games, max_games),
+                "notes": notes,
+                "partial": any(kind in ("limited", "down") for _, _, kind in problems),
+                **reports,
+            }
             st.session_state.report_cache[key] = cached
             report_cache.save_report(cid, cached)
             cache_note = "Fetched fresh and saved to server cache."
@@ -451,12 +496,18 @@ def main():
         active = st.session_state.report_cache[st.session_state["active_key"]]
         active_share_id = st.session_state.get("active_share_id")
 
+    if active is None and not generate:
+        with example_slot.container():
+            render_example()
+
     if active:
-        games = active["games"]
         if preview_mode:
             st.caption("Shared preview (read-only cache). Generate your own with the form above.")
         elif cache_note:
             st.caption(cache_note)
+
+        for note in active["notes"]:
+            st.warning(note)
 
         if active_share_id:
             url = report_cache.share_url(active_share_id, PUBLIC_APP_URL)
@@ -465,16 +516,16 @@ def main():
         top_l, top_r = st.columns([3, 1])
         with top_l:
             label = "Shared report" if preview_mode else "Report ready"
-            st.success(f"{label} from {len(games):,} games.")
+            st.success(f"{label} from {active['n_games']:,} games.")
         with top_r:
             st.download_button(
                 "Download HTML",
-                data=active["offline_html"].encode("utf-8"),
+                data=lambda html=active["html"]: offline_html(html).encode("utf-8"),
                 file_name="chess_signature.html",
                 mime="text/html",
                 use_container_width=True,
             )
-        more = None if preview_mode else next_limit(games, active["max_games"])
+        more = None if preview_mode else active["more"]
         if more:
             st.button(
                 f"Load up to {more:,} games per account",

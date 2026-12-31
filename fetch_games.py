@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 
 import requests
 
+from turns import TurnQueue
+
 # ---------------------------------------------------------------------------
 # CONFIG -- put your own usernames here. Add as many as you want to each list.
 # ---------------------------------------------------------------------------
@@ -31,6 +33,11 @@ LICHESS_MAX_GAMES = 8000
 
 # Standard chess only, so variants don't use up the per-account cap.
 LICHESS_PERFS = "ultraBullet,bullet,blitz,rapid,classical,correspondence"
+
+# Lichess asks for one request at a time, so everyone on this server shares a
+# line. Big downloads go back to the end of the line after each page.
+LICHESS_LINE = TurnQueue()
+LICHESS_PAGE = 300
 
 CACHE_FILE = "games_cache.json"
 # Chess.com requires a descriptive User-Agent with contact info.
@@ -63,27 +70,48 @@ def save_cache(cache):
     os.replace(tmp, CACHE_FILE)
 
 
-def get(url, headers=None, stream=False, tries=5, progress=None):
+def _pause(seconds, progress, msg):
+    """Sleep, reporting once a second so a closed tab can stop the wait."""
+    if not progress:
+        log(msg)
+        time.sleep(seconds)
+        return
+    for _ in range(int(seconds)):
+        progress(msg, None)
+        time.sleep(1)
+
+
+def get(url, headers=None, stream=False, tries=5, progress=None, min_wait=0):
     """GET with polite backoff on 429."""
     h = {"User-Agent": UA}
     if headers:
         h.update(headers)
     for attempt in range(tries):
         r = requests.get(url, headers=h, stream=stream, timeout=60)
-        if r.status_code == 429:
-            wait = int(r.headers.get("Retry-After", "0")) or (5 * (attempt + 1))
-            _progress(progress, f"    rate limited, waiting {wait}s...", None)
-            time.sleep(wait)
+        if r.status_code == 429 and attempt < tries - 1:
+            retry_after = str(r.headers.get("Retry-After", ""))
+            wait = int(retry_after) if retry_after.isdigit() else 5 * (attempt + 1)
+            wait = max(wait, min_wait)
+            _pause(wait, progress, f"    rate limited, waiting {wait}s...")
             continue
         r.raise_for_status()
         return r
-    r.raise_for_status()
-    return r
+
+
+def _why(error):
+    """Turn a requests error into 'missing', 'limited' or 'down'."""
+    code = getattr(getattr(error, "response", None), "status_code", None)
+    return {404: "missing", 410: "missing", 429: "limited"}.get(code, "down")
+
+
+def _note(problems, platform, user, kind):
+    if problems is not None:
+        problems.append((platform, user, kind))
 
 
 # ------------------------------- Chess.com ---------------------------------
 def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
-                   max_games=None):
+                   max_games=None, problems=None):
     _progress(progress, f"[chess.com] {user}", frac_base)
     months_done = cache["chesscom_months_done"].setdefault(user.lower(), [])
     try:
@@ -91,14 +119,16 @@ def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
             f"https://api.chess.com/pub/player/{user}/games/archives",
             progress=progress,
         ).json()
-    except requests.HTTPError as e:
+    except requests.RequestException as e:
         _progress(progress, f"    could not read archives for {user}: {e}", frac_base)
+        _note(problems, "chess.com", user, _why(e))
         return 0
     added = 0
     archives = arch.get("archives", [])
     if max_games:
         return _fetch_chesscom_latest(
             user, archives, cache, int(max_games), progress, frac_base, frac_span,
+            problems,
         )
     n_arch = max(len(archives), 1)
     for i, month_url in enumerate(archives):
@@ -109,7 +139,7 @@ def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
             continue
         try:
             data = get(month_url, progress=progress).json()
-        except requests.HTTPError as e:
+        except requests.RequestException as e:
             _progress(progress, f"    skip {month_url}: {e}", None)
             continue
         # if refreshing current month, drop its old rows first
@@ -135,16 +165,19 @@ def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
 
 
 def _fetch_chesscom_latest(user, archives, cache, max_games, progress,
-                           frac_base, frac_span):
+                           frac_base, frac_span, problems):
     """Walk months newest first and stop once max_games are collected."""
     added = 0
     for month_url in reversed(archives):
         key = month_url.rsplit("/player/", 1)[-1]  # user/YYYY/MM
         try:
             data = get(month_url, progress=progress).json()
-        except requests.HTTPError as e:
+        except requests.RequestException as e:
             _progress(progress, f"    skip {month_url}: {e}", None)
-            continue
+            if _why(e) == "missing":
+                continue
+            _note(problems, "chess.com", user, _why(e))
+            break
         # Each month lists games oldest first.
         for g in reversed(data.get("games", [])):
             if g.get("rules") != "chess":
@@ -154,7 +187,7 @@ def _fetch_chesscom_latest(user, archives, cache, max_games, progress,
             if added >= max_games:
                 break
         frac = frac_base + frac_span * (added / max_games)
-        _progress(progress, f"    {key.split('/', 1)[-1]}  (+{added} so far)", frac)
+        _progress(progress, f"    {added} games so far", frac)
         if added >= max_games:
             break
         time.sleep(0.4)  # be polite
@@ -199,7 +232,7 @@ def classify_chesscom_result(r):
 
 # -------------------------------- Lichess ----------------------------------
 def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
-                  progress=None, frac_base=0.0, frac_span=1.0):
+                  progress=None, frac_base=0.0, frac_span=1.0, problems=None):
     _progress(progress, f"[lichess] {user}", frac_base)
     # remove any prior rows for this account so we get a clean refresh
     cache["games"] = [
@@ -210,31 +243,58 @@ def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
     token = (lichess_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    url = (f"https://lichess.org/api/games/user/{user}"
-           f"?max={int(lichess_max)}&perfType={LICHESS_PERFS}"
-           f"&opening=true&moves=true"
-           f"&clocks=true&evals=false&pgnInJson=false")
-    added = 0
-    try:
-        r = get(url, headers=headers, stream=True, progress=progress)
-    except requests.HTTPError as e:
-        _progress(progress, f"    could not read games for {user}: {e}", frac_base)
-        return 0
-    for line in r.iter_lines():
-        if not line:
-            continue
-        g = json.loads(line)
-        if g.get("variant", "standard") != "standard":
-            continue
-        rec = normalize_lichess(g, user)
-        if rec:
-            cache["games"].append(rec)
-            added += 1
-            if added % 100 == 0:
-                frac = frac_base + frac_span * min(0.95, added / max(int(lichess_max), 1))
-                _progress(progress, f"    {added} games...", frac)
+    base_url = (f"https://lichess.org/api/games/user/{user}?perfType={LICHESS_PERFS}"
+                f"&opening=true&moves=true&clocks=true&evals=false&pgnInJson=false")
+    total = max(int(lichess_max), 1)
+    seen = added = 0
+    until = None
+
+    def on_wait(ahead):
+        people = "person" if ahead == 1 else "people"
+        _progress(progress, f"    waiting for Lichess, {ahead} {people} ahead of you", None)
+
+    while seen < total:
+        want = min(LICHESS_PAGE, total - seen)
+        url = f"{base_url}&max={want}" + (f"&until={until}" if until else "")
+        got = 0
+        with LICHESS_LINE.turn(on_wait):
+            try:
+                r = get(url, headers=headers, stream=True, progress=progress,
+                        tries=2, min_wait=60)
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    g = json.loads(line)
+                    got += 1
+                    until = g["createdAt"] - 1
+                    if g.get("variant", "standard") != "standard":
+                        continue
+                    cache["games"].append(normalize_lichess(g, user))
+                    added += 1
+                    if added % 50 == 0:
+                        frac = frac_base + frac_span * min(0.95, added / total)
+                        _progress(progress, f"    {added} games...", frac)
+            except (requests.RequestException, ValueError) as e:
+                _progress(progress, f"    could not read games for {user}: {e}", None)
+                kind = _why(e)
+                if kind == "missing" and _lichess_closed(user):
+                    kind = "closed"
+                _note(problems, "lichess", user, kind)
+                break
+        seen += got
+        if got < want:
+            break
     _progress(progress, f"    done, added {added} games", frac_base + frac_span)
     return added
+
+
+def _lichess_closed(user):
+    """Closed accounts answer 404 for games, but their profile says so."""
+    try:
+        profile = get(f"https://lichess.org/api/user/{user}", tries=1).json()
+        return bool(profile.get("disabled"))
+    except (requests.RequestException, ValueError):
+        return False
 
 
 def normalize_lichess(g, account):
@@ -280,13 +340,16 @@ def iso(epoch_seconds):
 
 
 def fetch_all(chesscom_users, lichess_users, lichess_token="", lichess_max=5000,
-              progress=None, cache=None, after_account=None, chesscom_max=None):
+              progress=None, cache=None, after_account=None, chesscom_max=None,
+              problems=None):
     """
     Fetch games for the given accounts and return the full list of game records.
     Does not write files. Pass an existing cache dict to keep Chess.com month
     incremental behavior; otherwise starts empty.
     chesscom_max, if given, keeps only that many of the latest games per
     Chess.com account and ignores the month cache.
+    problems, if given, is a list that collects (platform, user, kind) for each
+    account that failed. kind is missing, closed, limited or down.
     after_account(cache), if given, is called after each account finishes
     (used by the CLI to persist games_cache.json).
     """
@@ -306,7 +369,7 @@ def fetch_all(chesscom_users, lichess_users, lichess_token="", lichess_max=5000,
         fetch_chesscom(
             u, cache, progress=progress,
             frac_base=done / total_accounts, frac_span=span,
-            max_games=chesscom_max,
+            max_games=chesscom_max, problems=problems,
         )
         done += 1
         if after_account:
@@ -320,6 +383,7 @@ def fetch_all(chesscom_users, lichess_users, lichess_token="", lichess_max=5000,
             lichess_max=lichess_max,
             progress=progress,
             frac_base=done / total_accounts, frac_span=span,
+            problems=problems,
         )
         done += 1
         if after_account:

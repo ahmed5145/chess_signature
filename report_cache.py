@@ -1,7 +1,7 @@
 """
 Server-side report cache (disk + optional Streamlit memory layer).
 
-Caches fetched games and rendered HTML by username set so repeat visitors
+Caches rendered HTML by username set so repeat visitors
 (and other sessions on the same host) skip Chess.com/Lichess fetches and the
 board walk. Entries expire after TTL and the directory is capped by count.
 """
@@ -13,11 +13,12 @@ import hashlib
 import json
 import pickle
 import time
+import uuid
 from pathlib import Path
 
 CACHE_DIR = Path(__file__).resolve().parent / ".cache" / "reports"
 TTL_SECONDS = 6 * 60 * 60  # 6 hours
-MAX_ENTRIES = 40
+MAX_ENTRIES = 2000  # about 30 KB each
 
 
 def cache_id(chesscom, lichess, token: str, max_games: int) -> str:
@@ -27,7 +28,7 @@ def cache_id(chesscom, lichess, token: str, max_games: int) -> str:
         # Hash token so the raw secret never appears in filenames.
         "token_fp": hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16],
         "max_games": int(max_games),
-        "v": 2,
+        "v": 3,
     }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
@@ -52,9 +53,7 @@ def load_report(cid: str):
     try:
         with gzip.open(path, "rb") as f:
             data = pickle.load(f)
-        if not isinstance(data, dict) or "games" not in data or "html" not in data:
-            return None
-        if not data.get("games"):
+        if not isinstance(data, dict) or "html" not in data:
             return None
         return data
     except Exception:
@@ -66,26 +65,32 @@ def load_report(cid: str):
 
 
 def save_report(cid: str, data: dict) -> None:
-    """Persist a successful report. Skips empty game lists."""
-    if not data or not data.get("games"):
-        return
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    """Persist a report. A failed write only costs the cache, never the report."""
     path = _path_for(cid)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with gzip.open(tmp, "wb", compresslevel=6) as f:
-        pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
-    tmp.replace(path)
-    _prune()
+    # Two visitors can save the same accounts at once, so each needs its own file.
+    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with gzip.open(tmp, "wb", compresslevel=6) as f:
+            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(path)
+        _prune()
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0  # already removed by another visitor
 
 
 def _prune() -> None:
-    if not CACHE_DIR.exists():
+    files = list(CACHE_DIR.glob("*.pkl.gz"))
+    if len(files) <= MAX_ENTRIES:
         return
-    files = sorted(
-        CACHE_DIR.glob("*.pkl.gz"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    files.sort(key=_mtime, reverse=True)
     for stale in files[MAX_ENTRIES:]:
         try:
             stale.unlink(missing_ok=True)
