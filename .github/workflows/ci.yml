@@ -70,3 +70,52 @@ jobs:
           assert "\ufffd" not in html
           print(f"smoke ok ({len(html)} chars)")
           PY
+
+      - name: Chess.com game with clocks
+        run: |
+          python - <<'PY'
+          from fetch_games import normalize_chesscom
+          from make_signature import build_html, extract_game_data
+
+          # A real Chess.com API record, with the player names replaced.
+          raw = {
+              "url": "https://www.chess.com/game/live/1",
+              "rules": "chess",
+              "time_class": "blitz",
+              "end_time": 1740173345,
+              "white": {"username": "DemoPlayer", "rating": 1717, "result": "win"},
+              "black": {"username": "DemoOpponent", "rating": 1706, "result": "checkmated"},
+              "pgn": (
+                  '[Event "Live Chess"]\n'
+                  '[Site "Chess.com"]\n'
+                  '[Date "2025.02.21"]\n'
+                  '[White "DemoPlayer"]\n'
+                  '[Black "DemoOpponent"]\n'
+                  '[Result "1-0"]\n'
+                  '[ECO "A40"]\n'
+                  '[ECOUrl "https://www.chess.com/openings/Englund-Gambit-2.dxe5"]\n'
+                  '[TimeControl "180"]\n'
+                  '[Termination "DemoPlayer won by checkmate"]\n'
+                  '\n'
+                  '1. d4 {[%clk 0:02:58.5]} 1... e5 {[%clk 0:02:59.8]} 2. dxe5 {[%clk 0:02:56.7]} 2... f6 {[%clk 0:02:59.2]} '
+                  '3. exf6 {[%clk 0:02:54.7]} 3... Nxf6 {[%clk 0:02:59.1]} 4. Bg5 {[%clk 0:02:53.2]} 4... Bc5 {[%clk 0:02:58.6]} '
+                  '5. e3 {[%clk 0:02:52.4]} 5... h6 {[%clk 0:02:57]} 6. Bh4 {[%clk 0:02:46]} 6... O-O {[%clk 0:02:54.4]} '
+                  '7. Nf3 {[%clk 0:02:43.3]} 7... d6 {[%clk 0:02:51.7]} 8. c3 {[%clk 0:02:41.5]} 8... a6 {[%clk 0:02:50.3]} '
+                  '9. Bc4+ {[%clk 0:02:40]} 9... Kh8 {[%clk 0:02:48.7]} 10. Nbd2 {[%clk 0:02:39.5]} 10... Bg4 {[%clk 0:02:46.8]} '
+                  '11. Ne4 {[%clk 0:02:36.6]} 11... Nxe4 {[%clk 0:02:41.4]} 12. Bxd8 {[%clk 0:02:34.4]} 12... Bxf3 {[%clk 0:02:36.4]} '
+                  '13. gxf3 {[%clk 0:02:33.4]} 13... Ng5 {[%clk 0:02:32.4]} 14. Bxg5 {[%clk 0:02:30.7]} 14... hxg5 {[%clk 0:02:30.9]} '
+                  '15. h4 {[%clk 0:02:28.3]} 15... Kh7 {[%clk 0:02:28.5]} 16. hxg5+ {[%clk 0:02:27.3]} 16... Kg6 {[%clk 0:02:28.1]} '
+                  '17. Qd3+ {[%clk 0:02:23]} 17... Kxg5 {[%clk 0:02:26.5]} 18. Qd5+ {[%clk 0:02:10]} 18... Kf6 {[%clk 0:02:24.3]} '
+                  '19. Qe6+ {[%clk 0:02:08.2]} 19... Kg5 {[%clk 0:02:22.6]} 20. O-O-O {[%clk 0:02:06.8]} 20... Nc6 {[%clk 0:02:20.2]} '
+                  '21. Rdg1# {[%clk 0:02:05.4]} 1-0\n'
+              ),
+          }
+          rec = normalize_chesscom(raw, "DemoPlayer", "demoplayer/2025/02")
+          sans, eco, opening, clocks, _ = extract_game_data(rec)
+          assert len(sans) == 41, len(sans)
+          assert opening == "Englund Gambit", opening
+          assert clocks and clocks[0] == 178.5 and None not in clocks, clocks
+          html = build_html([rec], embed_plotly=False)
+          assert "Chess personality card" in html
+          print("chess.com game ok")
+          PY
