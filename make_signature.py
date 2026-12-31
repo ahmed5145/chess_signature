@@ -1226,7 +1226,7 @@ def assemble_html(df, activity, captures, stats, axes, code, archetype, gm1, gm2
   }}
 </style></head><body><div class="wrap">
   <h1>Chess Signature</h1>
-  <p class="sub">Every rated game across your accounts, turned into one picture.</p>
+  <p class="sub">Your public games, turned into one picture.</p>
   {body}
   <p class="footer">{esc(footer)}</p>
 </div></body></html>"""
