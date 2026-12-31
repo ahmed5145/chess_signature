@@ -29,6 +29,9 @@ LICHESS_TOKEN = os.environ.get("LICHESS_TOKEN", "").strip()
 # Cap per Lichess account so a huge history doesn't take forever. Raise/remove freely.
 LICHESS_MAX_GAMES = 8000
 
+# Standard chess only, so variants don't use up the per-account cap.
+LICHESS_PERFS = "ultraBullet,bullet,blitz,rapid,classical,correspondence"
+
 CACHE_FILE = "games_cache.json"
 # Chess.com requires a descriptive User-Agent with contact info.
 UA = "chess-signature/1.0 (https://github.com/ahmed5145/chess_signature; personal analytics)"
@@ -79,7 +82,8 @@ def get(url, headers=None, stream=False, tries=5, progress=None):
 
 
 # ------------------------------- Chess.com ---------------------------------
-def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0):
+def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
+                   max_games=None):
     _progress(progress, f"[chess.com] {user}", frac_base)
     months_done = cache["chesscom_months_done"].setdefault(user.lower(), [])
     try:
@@ -92,6 +96,10 @@ def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0):
         return 0
     added = 0
     archives = arch.get("archives", [])
+    if max_games:
+        return _fetch_chesscom_latest(
+            user, archives, cache, int(max_games), progress, frac_base, frac_span,
+        )
     n_arch = max(len(archives), 1)
     for i, month_url in enumerate(archives):
         key = month_url.rsplit("/player/", 1)[-1]  # user/YYYY/MM
@@ -121,6 +129,34 @@ def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0):
             months_done.append(key)
         frac = frac_base + frac_span * ((i + 1) / n_arch)
         _progress(progress, f"    {key.split('/', 1)[-1]}  (+{added} so far)", frac)
+        time.sleep(0.4)  # be polite
+    _progress(progress, f"    done, added {added} games", frac_base + frac_span)
+    return added
+
+
+def _fetch_chesscom_latest(user, archives, cache, max_games, progress,
+                           frac_base, frac_span):
+    """Walk months newest first and stop once max_games are collected."""
+    added = 0
+    for month_url in reversed(archives):
+        key = month_url.rsplit("/player/", 1)[-1]  # user/YYYY/MM
+        try:
+            data = get(month_url, progress=progress).json()
+        except requests.HTTPError as e:
+            _progress(progress, f"    skip {month_url}: {e}", None)
+            continue
+        # Each month lists games oldest first.
+        for g in reversed(data.get("games", [])):
+            if g.get("rules") != "chess":
+                continue  # skip chess960 / bughouse / etc.
+            cache["games"].append(normalize_chesscom(g, user, key))
+            added += 1
+            if added >= max_games:
+                break
+        frac = frac_base + frac_span * (added / max_games)
+        _progress(progress, f"    {key.split('/', 1)[-1]}  (+{added} so far)", frac)
+        if added >= max_games:
+            break
         time.sleep(0.4)  # be polite
     _progress(progress, f"    done, added {added} games", frac_base + frac_span)
     return added
@@ -175,7 +211,8 @@ def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
     if token:
         headers["Authorization"] = f"Bearer {token}"
     url = (f"https://lichess.org/api/games/user/{user}"
-           f"?max={int(lichess_max)}&opening=true&moves=true"
+           f"?max={int(lichess_max)}&perfType={LICHESS_PERFS}"
+           f"&opening=true&moves=true"
            f"&clocks=true&evals=false&pgnInJson=false")
     added = 0
     try:
@@ -193,7 +230,7 @@ def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
         if rec:
             cache["games"].append(rec)
             added += 1
-            if added % 500 == 0:
+            if added % 100 == 0:
                 frac = frac_base + frac_span * min(0.95, added / max(int(lichess_max), 1))
                 _progress(progress, f"    {added} games...", frac)
     _progress(progress, f"    done, added {added} games", frac_base + frac_span)
@@ -243,11 +280,13 @@ def iso(epoch_seconds):
 
 
 def fetch_all(chesscom_users, lichess_users, lichess_token="", lichess_max=5000,
-              progress=None, cache=None, after_account=None):
+              progress=None, cache=None, after_account=None, chesscom_max=None):
     """
     Fetch games for the given accounts and return the full list of game records.
     Does not write files. Pass an existing cache dict to keep Chess.com month
     incremental behavior; otherwise starts empty.
+    chesscom_max, if given, keeps only that many of the latest games per
+    Chess.com account and ignores the month cache.
     after_account(cache), if given, is called after each account finishes
     (used by the CLI to persist games_cache.json).
     """
@@ -267,6 +306,7 @@ def fetch_all(chesscom_users, lichess_users, lichess_token="", lichess_max=5000,
         fetch_chesscom(
             u, cache, progress=progress,
             frac_base=done / total_accounts, frac_span=span,
+            max_games=chesscom_max,
         )
         done += 1
         if after_account:
