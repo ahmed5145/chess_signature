@@ -15,8 +15,8 @@ class TurnQueue:
 
     @contextmanager
     def turn(self, on_wait=None):
-        """Hold a turn. on_wait(people_ahead) runs about once a second."""
-        me = object()
+        """Hold a turn. on_wait(people_ahead) runs whenever the line moves up."""
+        me, told = object(), None
         with self._changed:
             self._line.append(me)
         try:
@@ -27,7 +27,8 @@ class TurnQueue:
                     self._changed.wait(1.0)
                     ahead = self._line.index(me) - self._slots + 1
                 # Outside the lock: Streamlit may stop the script here.
-                if ahead > 0 and on_wait:
+                if ahead > 0 and ahead != told and on_wait:
+                    told = ahead
                     on_wait(ahead)
             yield
         finally:
