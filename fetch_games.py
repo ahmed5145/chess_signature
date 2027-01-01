@@ -92,7 +92,7 @@ def get(url, headers=None, stream=False, tries=5, progress=None, min_wait=0):
             retry_after = str(r.headers.get("Retry-After", ""))
             wait = int(retry_after) if retry_after.isdigit() else 5 * (attempt + 1)
             wait = max(wait, min_wait)
-            _pause(wait, progress, f"    rate limited, waiting {wait}s...")
+            _pause(wait, progress, f"    The site asked us to slow down. Trying again in under {wait} seconds")
             continue
         r.raise_for_status()
         return r
@@ -112,7 +112,7 @@ def _note(problems, platform, user, kind):
 # ------------------------------- Chess.com ---------------------------------
 def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
                    max_games=None, problems=None):
-    _progress(progress, f"[chess.com] {user}", frac_base)
+    _progress(progress, f"Asking Chess.com for {user}'s games", frac_base)
     months_done = cache["chesscom_months_done"].setdefault(user.lower(), [])
     try:
         arch = get(
@@ -160,7 +160,7 @@ def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
         frac = frac_base + frac_span * ((i + 1) / n_arch)
         _progress(progress, f"    {key.split('/', 1)[-1]}  (+{added} so far)", frac)
         time.sleep(0.4)  # be polite
-    _progress(progress, f"    done, added {added} games", frac_base + frac_span)
+    _progress(progress, f"    {added} games read", frac_base + frac_span)
     return added
 
 
@@ -191,7 +191,7 @@ def _fetch_chesscom_latest(user, archives, cache, max_games, progress,
         if added >= max_games:
             break
         time.sleep(0.4)  # be polite
-    _progress(progress, f"    done, added {added} games", frac_base + frac_span)
+    _progress(progress, f"    {added} games read", frac_base + frac_span)
     return added
 
 
@@ -233,7 +233,7 @@ def classify_chesscom_result(r):
 # -------------------------------- Lichess ----------------------------------
 def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
                   progress=None, frac_base=0.0, frac_span=1.0, problems=None):
-    _progress(progress, f"[lichess] {user}", frac_base)
+    _progress(progress, f"Asking Lichess for {user}'s games", frac_base)
     # remove any prior rows for this account so we get a clean refresh
     cache["games"] = [
         g for g in cache["games"]
@@ -251,7 +251,7 @@ def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
 
     def on_wait(ahead):
         people = "person" if ahead == 1 else "people"
-        _progress(progress, f"    waiting for Lichess, {ahead} {people} ahead of you", None)
+        _progress(progress, f"    {ahead} {people} ahead of you. Lichess serves one at a time", None)
 
     while seen < total:
         want = min(LICHESS_PAGE, total - seen)
@@ -273,7 +273,7 @@ def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
                     added += 1
                     if added % 50 == 0:
                         frac = frac_base + frac_span * min(0.95, added / total)
-                        _progress(progress, f"    {added} games...", frac)
+                        _progress(progress, f"    {added} games so far", frac)
             except (requests.RequestException, ValueError) as e:
                 _progress(progress, f"    could not read games for {user}: {e}", None)
                 kind = _why(e)
@@ -284,7 +284,7 @@ def fetch_lichess(user, cache, lichess_token="", lichess_max=5000,
         seen += got
         if got < want:
             break
-    _progress(progress, f"    done, added {added} games", frac_base + frac_span)
+    _progress(progress, f"    {added} games read", frac_base + frac_span)
     return added
 
 

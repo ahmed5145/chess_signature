@@ -1,42 +1,38 @@
 # Chess Signature
 
-Turn your Chess.com and Lichess games into a shareable chess personality report.
+Turn your Chess.com and Lichess games into a signature you can share.
 
 **Live demo:** [chess-signature.streamlit.app](https://chess-signature.streamlit.app/)
 
-Paste one or more usernames, wait for the fetch, get a full HTML report you can screenshot or download.
+Type a username. It draws one of your checkmates as a single pen stroke and names the kind of player it belongs to. Save the card or send its link.
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Streamlit](https://img.shields.io/badge/streamlit-live-FF4B4B)](https://chess-signature.streamlit.app/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![CI](https://github.com/ahmed5145/chess_signature/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmed5145/chess_signature/actions/workflows/ci.yml)
 
-![Chess Signature personality card](docs/preview.png)
+<img src="docs/preview.png" alt="JustAcceptDraw's card: The Iron Specialist" width="420" />
 
 ## What you get
 
-- Personality card with a 4-letter style code and a playful GM double
-- Board heatmaps (where your pieces land and die)
-- Opening repertoire, weapons, and nemeses
-- Rating curves, streaks, color edge, win rate by hour (UTC)
-- Fun counters: captures, castles, promotions, fastest mate, and more
-- Offline HTML download (Plotly bundled)
+- A card with your line, your player type and two odd facts from your games
+- A link for any username, like `/?chesscom=JustAcceptDraw` or `/?lichess=name`
+- All the numbers: heatmaps, openings, rating, streaks and the hours you play (UTC)
+- A copy of the full report that opens offline
 
-Style axes are heuristics from your games only. No engine eval, no API keys required for Chess.com.
+Types compare your habits with 64 real players. No engine, no API keys, no signup.
 
-<p align="center">
-  <img src="docs/preview-stats.png" alt="Stats and streaks" width="48%" />
-  <img src="docs/preview-rating.png" alt="Rating and activity charts" width="48%" />
-</p>
+### How the line is drawn
+
+It follows the squares your moves landed on, in order, left to right. A checkmate comes first, then a win, then any game. Of your checkmates it picks the one that makes the liveliest line.
 
 ## Try it online
 
 1. Open [chess-signature.streamlit.app](https://chess-signature.streamlit.app/)
-2. Enter Chess.com and/or Lichess usernames (comma-separated, up to 6 total)
-3. Click **Generate report**
-4. Download the HTML if you want a file that works offline
+2. Pick Chess.com or Lichess and type a username
+3. Press **Show my signature**
 
-The first report uses the latest 300 games per account. You can load up to 10,000, which can take a few minutes. Times in the report are UTC.
+The first report uses the latest 300 games per account. More options reads up to 10,000 and combines up to 6 accounts, which can take a few minutes. Times in the report are UTC.
 
 ## Run locally
 
@@ -76,8 +72,13 @@ python fetch_games.py
 |------|------|
 | `app.py` | Streamlit UI |
 | `fetch_games.py` | Chess.com + Lichess fetch (`fetch_all`) |
-| `make_signature.py` | Report builder (`build_html`) |
-| `report_cache.py` | Saved reports and share links |
+| `make_signature.py` | Counts everything and builds the full report |
+| `signature.py` | Turns moves into the pen line and picks the liveliest one |
+| `card.py` | Draws the share card (PNG) |
+| `facts.py` | The two odd facts on the card |
+| `look.py` | Styles and small HTML pieces for the app |
+| `scoring.py` | Types and GM doubles, scored against 64 real players |
+| `report_cache.py` | Saved reports |
 | `turns.py` | Waiting line when many people use the app at once |
 | `requirements.txt` | Dependencies |
 | `.github/workflows/ci.yml` | Import + tiny report smoke test |
@@ -86,7 +87,8 @@ python fetch_games.py
 
 - Public APIs only. Chess.com asks for a descriptive User-Agent (included).
 - Lichess allows one request at a time, so Lichess downloads share a line.
-- Lichess token is optional (More options in the app, or `LICHESS_TOKEN` for CLI).
+- `LICHESS_TOKEN` is optional and only used by the command line.
+- The font is Bricolage Grotesque, under the SIL Open Font License (`fonts/OFL.txt`).
 - Cap of 6 accounts per run in the web app to keep free hosting happy.
 
 ## License

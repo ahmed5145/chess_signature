@@ -18,7 +18,7 @@ from pathlib import Path
 
 CACHE_DIR = Path(__file__).resolve().parent / ".cache" / "reports"
 TTL_SECONDS = 6 * 60 * 60  # 6 hours
-MAX_ENTRIES = 2000  # about 30 KB each
+MAX_ENTRIES = 2000  # about 80 KB each
 
 
 def cache_id(chesscom, lichess, token: str, max_games: int) -> str:
@@ -28,7 +28,7 @@ def cache_id(chesscom, lichess, token: str, max_games: int) -> str:
         # Hash token so the raw secret never appears in filenames.
         "token_fp": hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16],
         "max_games": int(max_games),
-        "v": 3,
+        "v": 5,
     }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
@@ -53,7 +53,7 @@ def load_report(cid: str):
     try:
         with gzip.open(path, "rb") as f:
             data = pickle.load(f)
-        if not isinstance(data, dict) or "html" not in data:
+        if not isinstance(data, dict) or "card" not in data:
             return None
         return data
     except Exception:
@@ -96,21 +96,3 @@ def _prune() -> None:
             stale.unlink(missing_ok=True)
         except OSError:
             pass
-
-
-def clear_report(cid: str) -> None:
-    try:
-        _path_for(cid).unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def is_valid_share_id(cid: str) -> bool:
-    if not cid or len(cid) > 64:
-        return False
-    return all(c in "0123456789abcdef" for c in cid.lower())
-
-
-def share_url(cid: str, base_url: str) -> str:
-    base = (base_url or "").rstrip("/")
-    return f"{base}/?s={cid}"
