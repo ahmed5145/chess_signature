@@ -2,6 +2,7 @@
 
 import base64
 import html
+from functools import lru_cache
 
 import card
 import signature
@@ -68,7 +69,7 @@ CSS = f"""
   @media (min-width: 641px) and (max-width: 1000px) {{ .cs-h1 {{ font-size: 43px; }} }}
   .stSelectbox button {{ min-width: 44px; min-height: 50px; }}
   @media (max-width: 760px) {{
-    .block-container {{ padding: 18px 16px 40px !important; }}
+    .block-container {{ padding: 18px 16px 96px !important; }}  /* room for Streamlit's badge */
     .cs-card {{ margin: 0 -16px; }}
     [data-testid="stHorizontalBlock"] {{ gap: 8px; }}
   }}
@@ -111,10 +112,16 @@ def picture(png, alt):
     return f'<div class="cs-card"><img src="data:image/png;base64,{data}" alt="{html.escape(alt)}"></div>'
 
 
-def working(player, line, detail, share):
+@lru_cache(maxsize=64)
+def _example_line(step):
+    return pen_line(EXAMPLE_LINE, step / 40)
+
+
+def working(player, detail, share):
     """The loading screen: the pen writes as the games arrive."""
+    step = round(40 * (0.04 + 0.96 * share))  # whole steps, so everyone shares the drawings
     return (f'<div class="cs-work" role="status"><div class="cs-h1">Reading {html.escape(player)}&#39;s games</div>'
-            f"{pen_line(line, 0.04 + 0.96 * share)}<p>{html.escape(detail)}</p></div>")
+            f"{_example_line(step)}<p>{html.escape(detail)}</p></div>")
 
 
 def note(title, text):
@@ -143,5 +150,26 @@ export default function ({ parentElement, data }) {
     }
     setTimeout(() => { button.textContent = "Copy the link"; }, 2500);
   };
+}
+"""
+
+
+def quiet_html(chessmate, repo):
+    link = '<a href="{}" target="_blank" rel="noopener">{}</a>'
+    return (f'<p>Made by the person behind {link.format(chessmate, "ChessMate")}, which coaches you from your own games. '
+            f'{link.format(repo, "Code on GitHub")}.</p>')
+
+
+QUIET_CSS = f"""
+  p {{ margin: 0; font-family: inherit; font-size: 15px; line-height: 1.42; color: {card.TEXT}; }}
+  a {{ color: {card.TEXT}; text-underline-offset: 3px; }}
+  a:focus-visible {{ outline: 3px solid {card.INK}; outline-offset: 3px; }}
+"""
+# The link opens by itself. The app only hears that it was used.
+QUIET_JS = """
+export default function ({ parentElement, setTriggerValue }) {
+  const link = parentElement.querySelector("a");
+  link.onclick = () => setTriggerValue("chessmate", true);
+  link.onauxclick = (e) => { if (e.button === 1) setTriggerValue("chessmate", true); };
 }
 """

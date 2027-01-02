@@ -233,7 +233,7 @@ def walk_game(sans, user_is_white, clocks_sec, activity, captures_taken, stats,
         piece = board.piece_at(move.from_square)
         is_capture = board.is_capture(move)
         is_ep = board.is_en_passant(move)
-        gives_check = board.gives_check(move)
+        gives_check = san.endswith(("+", "#"))  # both sites mark checks
         is_castle = board.is_castling(move)
         target = move.to_square
         fullmove = board.fullmove_number
@@ -402,7 +402,9 @@ def measure_habits(df, stats):
 
 
 def compute_axes(df, stats):
-    axes = scoring.score(measure_habits(df, stats))
+    habits = measure_habits(df, stats)
+    axes = scoring.score(habits)
+    axes["peers"] = scoring.peers(habits["rating"])
     axes["decisiveness"] = 100 * (1.0 - float((df["result"] == "draw").mean()))
     return axes
 
@@ -836,7 +838,7 @@ def traits_html(axes, code, title, gms):
     return f"""
     <section class="panel text-panel">
       <h2>Why {esc(title)}</h2>
-      <p>Each dot shows where they sit among 64 other players. The middle is typical.</p>
+      <p>Each dot shows where they sit among {axes["peers"]}. The middle is typical.</p>
       <div class="meters">{meters}</div>
       <p>Their style code is {esc(code)}, strongest habit first. After {esc(gms[0])}, the closest
       match is {esc(gms[1])}. It's for fun and says nothing about strength.</p>
@@ -1102,21 +1104,28 @@ def offline_html(html, card_png=None):
 
 
 def build_reports(games):
-    """One board walk, then the card and the full page."""
-    args, details = _analyze(games)
+    """One board walk, then the card. "counts" is what full_page needs."""
+    (df, activity, captures, stats, intro), details = _analyze(games)
+    df = df.drop(columns=["pgn", "moves", "clocks"], errors="ignore")
+    stats = {k: v for k, v in stats.items() if k != "drawable"}
     return {
         "card": card.draw_card(details),
         "alt": card.alt_text(details),
         "player": details["player"],
         "title": details["title"],
-        "html": assemble_html(*args),
+        "counts": (df, activity, captures, stats, intro),
     }
+
+
+def full_page(report):
+    """The page with all the numbers. Made on demand, since most people only want the card."""
+    return assemble_html(*report["counts"])
 
 
 def build_html(games, embed_plotly=False):
     """The full page as one HTML string, card included."""
     report = build_reports(games)
-    html = offline_html(report["html"], report["card"])
+    html = offline_html(full_page(report), report["card"])
     return html if embed_plotly else html.replace(
         f"<script>{get_plotlyjs()}</script>", PLOTLY_TAG, 1)
 

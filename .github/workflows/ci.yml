@@ -21,7 +21,7 @@ jobs:
 
       - name: Import check
         run: |
-          python -m py_compile app.py card.py facts.py fetch_games.py look.py make_signature.py report_cache.py scoring.py signature.py turns.py
+          python -m py_compile app.py card.py counts.py facts.py fetch_games.py look.py make_signature.py report_cache.py scoring.py signature.py turns.py
           python -c "import fetch_games; import make_signature; print('imports ok')"
 
       - name: Tiny report smoke test
@@ -182,6 +182,13 @@ jobs:
               code, name = scoring.player_type(scoring.score(dict(zip(keys, values))))
               assert name == want, (name, want)
               assert len(set(code)) == 4, code
+          # Top players are compared with each other, or they all look alike.
+          top = [(3413, 0.1532, 0.2033, 1.4633, 0.1008, 0.0773, 0.5133, 1.7767),
+                 (3314, 0.1636, 0.21, 1.8133, 0.1182, 0.0397, 0.56, 1.6067),
+                 (3220, 0.2555, 0.21, 1.8933, 0.0552, 0.19, 0.47, 2),
+                 (3164, 0.1507, 0.2867, 1.8767, 0.2186, 0.0555, 0.54, 1.49)]
+          names = {scoring.player_type(scoring.score(dict(zip(keys, v))))[1] for v in top}
+          assert len(names) == 4, names
           for a, b in combinations(scoring.LETTERS, 2):
               for x in a[1:]:
                   for y in b[1:]:
@@ -213,4 +220,64 @@ jobs:
               image = Image.open(io.BytesIO(png))
               assert image.size == (1080, 1350) and len(png) < 200_000
           print("cards ok")
+          PY
+
+      - name: Counting sends totals only and never breaks the app
+        run: |
+          python - <<'PY'
+          import json
+          import time
+
+          import counts
+
+          counts.add("reports")  # no secrets: off, and no error
+          assert counts._sender is None
+
+          sent, down = [], [False]
+
+          class Reply:
+              def raise_for_status(self):
+                  pass
+
+              def json(self):
+                  return [{"result": 1}]
+
+          def post(url, json=None, headers=None, timeout=None):
+              if down[0]:
+                  raise OSError("database is down")
+              sent.append((url, json))
+              return Reply()
+
+          def settle():
+              for _ in range(100):
+                  if counts._waiting.empty():
+                      break
+                  time.sleep(0.02)
+              time.sleep(0.1)
+
+          counts._settings = lambda: ("https://example.test", "token")
+          counts.requests = type("Requests", (), {"post": staticmethod(post)})
+          down[0] = True
+          counts.add("cards")
+          settle()
+          down[0] = False
+          for name in counts.NAMES:
+              counts.add(name)
+          settle()
+          assert len(sent) == 3, sent
+          for url, commands in sent:
+              [[command, name, day, step]] = commands
+              assert (command, step) == ("HINCRBY", 1) and name in counts.NAMES and len(day) == 10
+          print("counting ok")
+          PY
+
+      - name: Games from a set position are skipped
+        run: |
+          python - <<'PY'
+          from fetch_games import _standard
+
+          assert _standard({"rules": "chess", "pgn": '[Event "Live Chess"]'})
+          assert not _standard({"rules": "chess", "pgn": '[SetUp "1"]\n[FEN "8/8/8/8/8/8/8/K6k w - - 0 1"]'})
+          assert not _standard({"rules": "chess960"})
+          print("set positions ok")
           PY

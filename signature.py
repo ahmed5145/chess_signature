@@ -46,7 +46,7 @@ def interest(squares):
     if len(squares) < 3:
         return -9.0
     pen, width, height = 62, 1000, 560
-    line = [(x, y) for x, y, _ in stroke(squares, width, height, pen)][::7]  # half a pen apart
+    line = path(squares, width, height, pen, gap=pen / 2, steps=8)
     pairs = list(zip(line, line[1:]))
     loops = sum(
         _cross(*pairs[i], *pairs[j])
@@ -85,22 +85,8 @@ def _cross(p, q, r, s):
 
 
 def stroke(squares, width, height, pen):
-    """
-    Circles (x, y, radius) that, drawn close together, make the pen line. The
-    whole line, thickness included, stays inside width by height.
-    """
-    pts = layout(squares) or [(0.0, 0.0)]
-    if len(pts) < 3:  # too short for a curve: a small wave
-        x, y = pts[0]
-        pts = [(x, y), (x + 1, y - 1), (x + 2, y + 0.4), (x + 3.2, y - 0.6)]
-    curve = _smooth(pts)
-    xs, ys = [p[0] for p in curve], [p[1] for p in curve]
-    pad = pen * 0.62
-    sx = (width - 2 * pad) / max(max(xs) - min(xs), 1e-6)
-    sy = min((height - 2 * pad) / max(max(ys) - min(ys), 1e-6), sx * 1.9)
-    top = (height - sy * (max(ys) - min(ys))) / 2
-    curve = [(pad + (x - min(xs)) * sx, top + (y - min(ys)) * sy) for x, y in curve]
-    curve = _even(curve, max(pen / 14, 0.6))
+    """Circles (x, y, radius) that, drawn close together, make the pen line."""
+    curve = path(squares, width, height, pen, gap=max(pen / 14, 0.6))
     out, r = [], pen * 0.42
     for i, (x, y) in enumerate(curve):
         ax, ay = curve[max(i - 2, 0)]
@@ -112,6 +98,25 @@ def stroke(squares, width, height, pen):
         ends = min(1.0, 0.45 + i * pen / 14 / (pen * 1.6), 0.45 + (len(curve) - 1 - i) * pen / 14 / (pen * 1.6))
         out.append((x, y, r * ends))
     return out
+
+
+def path(squares, width, height, pen, gap, steps=20):
+    """
+    The middle of the pen line as points one gap apart. Leaves room for the pen,
+    so the whole line stays inside width by height.
+    """
+    pts = layout(squares) or [(0.0, 0.0)]
+    if len(pts) < 3:  # too short for a curve: a small wave
+        x, y = pts[0]
+        pts = [(x, y), (x + 1, y - 1), (x + 2, y + 0.4), (x + 3.2, y - 0.6)]
+    curve = _smooth(pts, steps)
+    xs, ys = [p[0] for p in curve], [p[1] for p in curve]
+    pad = pen * 0.62
+    sx = (width - 2 * pad) / max(max(xs) - min(xs), 1e-6)
+    sy = min((height - 2 * pad) / max(max(ys) - min(ys), 1e-6), sx * 1.9)
+    top = (height - sy * (max(ys) - min(ys))) / 2
+    curve = [(pad + (x - min(xs)) * sx, top + (y - min(ys)) * sy) for x, y in curve]
+    return _even(curve, gap)
 
 
 def _smooth(pts, steps=20):

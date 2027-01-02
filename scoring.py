@@ -38,6 +38,28 @@ TABLES = {
     "finish": [-58.67, -41.46, -34.4, -29.07, -22.26, -15, -12.55, -9.06, -5.71, -2.66, 3.48,
                6.63, 8.29, 10.45, 15.12, 20.27, 22.2, 26.81, 30.68, 34.26, 55.24],
 }
+# The same habits for 15 of the strongest players on Chess.com (rated 2968 to
+# 3413, measured the same day). Next to the 64 above, 10 of these 15 got the same
+# type, so anyone this strong is compared with them instead.
+TOP_RATING = 2800
+TOP_TABLES = {
+    "opposite": [0.0732, 0.0808, 0.0909, 0.1026, 0.1123, 0.1318, 0.1488, 0.1497, 0.1503, 0.1515, 0.1532,
+        0.1543, 0.1574, 0.1614, 0.1631, 0.1641, 0.1664, 0.1732, 0.1897, 0.2167, 0.2555],
+    "early_queen": [0.1433, 0.1618, 0.1738, 0.1823, 0.1986, 0.2067, 0.21, 0.21, 0.2122, 0.2166, 0.2233,
+        0.228, 0.2313, 0.234, 0.2387, 0.2434, 0.2501, 0.2616, 0.2751, 0.2841, 0.2867],
+    "early_captures": [1.4096, 1.4472, 1.4875, 1.528, 1.5576, 1.577, 1.6163, 1.7158, 1.74, 1.7547, 1.7733,
+        1.8013, 1.8147, 1.8227, 1.8647, 1.885, 1.8993, 1.9201, 1.9472, 1.9683, 1.98],
+    "mates": [0.0552, 0.0607, 0.0664, 0.0743, 0.0949, 0.1067, 0.1137, 0.1176, 0.1251, 0.138, 0.1574,
+        0.1764, 0.1875, 0.1921, 0.1939, 0.1961, 0.1991, 0.204, 0.213, 0.253, 0.3333],
+    "repeat_opening": [0.0397, 0.0403, 0.0419, 0.0442, 0.0465, 0.0507, 0.0544, 0.0554, 0.0557, 0.0559, 0.056,
+        0.0578, 0.0605, 0.0635, 0.0638, 0.0658, 0.0697, 0.0764, 0.0856, 0.1208, 0.19],
+    "long_games": [0.434, 0.4353, 0.4495, 0.4727, 0.4914, 0.505, 0.5186, 0.5373, 0.5477, 0.555, 0.56,
+        0.5693, 0.584, 0.6, 0.6, 0.6117, 0.624, 0.6264, 0.6289, 0.6568, 0.7186],
+    "slowness": [1.2767, 1.314, 1.394, 1.5017, 1.5834, 1.625, 1.6552, 1.697, 1.7472, 1.7945, 1.8362,
+        1.8552, 1.8851, 1.9249, 1.9755, 1.995, 2.0, 2.0, 2.0226, 2.0674, 2.1368],
+    "attack": [4.8, 14.37, 21.73, 27.85, 36.41, 39.75, 41.93, 46.43, 49.85, 52.64, 54.83,
+        54.89, 57.36, 61.33, 63.46, 64.29, 65.64, 69.57, 70.98, 74.19, 80.36],
+}
 # Weaker players check and mate more, so both scores compare a player with
 # others near their own rating. Slope and intercept of percentile on rating.
 ATTACK_BY_RATING = (-0.0227, 82.17)
@@ -99,9 +121,9 @@ GM_STYLES = {
 }
 
 
-def percentile(table, value):
+def percentile(table, value, tables=TABLES):
     """Where value falls among the players in a table, 0 to 100."""
-    points = TABLES[table]
+    points = tables[table]
     lo = bisect_left(points, value - 1e-9)
     hi = bisect_right(points, value + 1e-9) - 1
     if lo == len(points):
@@ -115,6 +137,8 @@ def percentile(table, value):
 
 def score(habits):
     """habits: the measured values named in TABLES, plus the average rating."""
+    if habits["rating"] >= TOP_RATING:
+        return _score_top(habits)
     rating = min(2300.0, max(300.0, habits["rating"]))
 
     def for_rating(raw, line):
@@ -129,6 +153,25 @@ def score(habits):
         "breadth": 100 - percentile("repeat_opening", habits["repeat_opening"]),
         "endgame": percentile("long_games", habits["long_games"]),
     }
+
+
+def _score_top(habits):
+    def among(table, value):
+        return percentile(table, value, TOP_TABLES)
+
+    attack = sum(among(k, habits[k]) for k in ("opposite", "early_queen", "early_captures")) / 3
+    return {
+        "aggression": among("attack", attack),
+        "tactics": among("mates", habits["mates"]),
+        "pace": 100 - among("slowness", habits["slowness"]),
+        "breadth": 100 - among("repeat_opening", habits["repeat_opening"]),
+        "endgame": among("long_games", habits["long_games"]),
+    }
+
+
+def peers(rating):
+    """Who a player is compared with, in words."""
+    return "15 of the strongest players online" if rating >= TOP_RATING else "64 other players"
 
 
 def player_type(axes):

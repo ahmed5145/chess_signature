@@ -2,6 +2,9 @@
 
 import scoring
 
+# Accounts of players who have died. People still look them up, so keep it plain.
+NO_JOKES = {"danielnaroditsky"}
+
 # What the two strongest traits say about someone, in plain words.
 HABITS = {
     "A": ("Attacks early", "attacks early"),
@@ -30,6 +33,8 @@ def pick_facts(player, m):
     Each entry is (how odd it is, topic, text). A topic is used at most once.
     """
     n = m["games"]
+    if player.lower() in NO_JOKES:
+        return [f"Won {m['wins']:,} of {n:,} games.", f"Best run: {m['best_streak']} wins in a row."]
     white, black = m["white"], m["black"]
     found = []
 
@@ -52,7 +57,8 @@ def pick_facts(player, m):
     if white >= 15 and count == white:
         add(72, "first", f"Opened with {move} in all {white} games as White.")
     elif white >= 15 and count / white > 0.95:
-        add(66, "first", f"Opened with {move} in {count} of {white} games as White. The others were moods.")
+        add(66, "first", f"Opened with {move} in {count} of {white} games as White. "
+            + ("The other was a mood." if white - count == 1 else "The others were moods."))
 
     declined = m["en_passant_chances"] - m["en_passant"]
     if m["en_passant_chances"] >= 5 and declined == 0:
@@ -85,7 +91,7 @@ def pick_facts(player, m):
     if m["pawn_mates"] >= 2:
         add(57 + 2 * m["pawn_mates"], "mates",
             f"Gave checkmate with a pawn {_times(m['pawn_mates'])}. Showing off.")
-    if m["mates"] and m["fastest_mate"] <= 10:
+    if m["mates"] and 2 <= m["fastest_mate"] <= 10:
         add(84 - 3 * m["fastest_mate"], "mates",
             f"Fastest checkmate: {m['fastest_mate']} moves. The opponent got their evening back.")
     if m["mates"] == 0 and m["wins"] >= 15:

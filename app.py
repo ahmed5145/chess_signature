@@ -9,10 +9,11 @@ from collections import Counter
 import streamlit as st
 
 import card
+import counts
 import look
 import report_cache
 from fetch_games import fetch_all
-from make_signature import build_reports, offline_html, with_font
+from make_signature import build_reports, full_page, offline_html, with_font
 from turns import BUILD_LINE
 
 MAX_ACCOUNTS = 6
@@ -21,6 +22,8 @@ APP_URL = "https://chess-signature.streamlit.app"
 REPO_URL = "https://github.com/ahmed5145/chess_signature"
 CHESSMATE_URL = "https://chess-mate.online"
 copy_button = st.components.v2.component("copy_link", html=look.COPY_HTML, css=look.COPY_CSS, js=look.COPY_JS)
+quiet_line = st.components.v2.component(
+    "quiet_line", html=look.quiet_html(CHESSMATE_URL, REPO_URL), css=look.QUIET_CSS, js=look.QUIET_JS)
 USERNAME_RE = re.compile(r"[A-Za-z0-9_-]{2,30}")
 PROFILE_LINK_RE = re.compile(r"(?:chess\.com/member|lichess\.org/@)/([^/?#\s]+)")
 SITES = {"chess.com": "Chess.com", "lichess": "Lichess"}
@@ -148,7 +151,7 @@ def run(req, screen):
         nonlocal done
         if share is not None:
             done = max(done, min(float(share), 1.0))
-        screen.html(look.working(who, look.EXAMPLE_LINE, message.strip(), done * 0.92))
+        screen.html(look.working(who, message.strip(), done * 0.92))
 
     show("Starting", 0.0)
     problems = []
@@ -215,11 +218,25 @@ def username_form(label, key, fill=True):
         st.rerun()
 
 
+def count_once(name, req):
+    """Count something once per person looked up, however often a visitor repeats it."""
+    who = ",".join(sorted(f"{site}/{u.lower()}" for site in SITES for u in req[site]))
+    counted = st.session_state.setdefault("counted", set())
+    if who != f"chess.com/{look.EXAMPLE_USER.lower()}" and (name, who) not in counted:
+        counted.add((name, who))
+        counts.add(name)
+
+
+@st.fragment
 def footer():
-    st.html(
-        f'<p class="cs-quiet">Made by the person behind <a href="{CHESSMATE_URL}">ChessMate</a>, which coaches '
-        f'you from your own games. <a href="{REPO_URL}">Code on GitHub</a>.</p>'
-    )
+    quiet_line(key="quiet", on_chessmate_change=lambda: counts.add("chessmate"))
+
+
+@st.fragment
+def save_button(req, report):
+    st.download_button("Save the card", data=report["card"], file_name=card.file_name(report["player"]),
+                       mime="image/png", type="primary", width="stretch",
+                       on_click=count_once, args=("cards", req))
 
 
 def home(failure):
@@ -281,8 +298,7 @@ def result(req, report):
             st.html(look.note(title, text))
         if mine:
             st.html(f'<h1 class="cs-h1">{"Now show someone" if player else ""}</h1>')
-            st.download_button("Save the card", data=report["card"], file_name=card.file_name(player),
-                               mime="image/png", type="primary", width="stretch", on_click="ignore")
+            save_button(req, report)
             copy_link(req)
             if report["more"]:
                 st.button(f"Redo it with {report['more']:,} games", width="stretch", on_click=ask,
@@ -295,6 +311,8 @@ def result(req, report):
     showing = st.session_state.get("numbers", False)
     st.button("Hide the numbers" if showing else "Show all the numbers", width="stretch", on_click=toggle_numbers)
     if showing:
+        if "html" not in report:
+            report["html"] = full_page(report)
         st.iframe(with_font(report["html"]), height="content")
         st.download_button(
             "Save the full report", width="stretch", mime="text/html",
@@ -347,6 +365,8 @@ def main():
             report, notes = run(req, screen)
             if report:
                 state["shown"] = (req, report)
+                if state.get("mine"):  # opening someone's link is not making a report
+                    count_once("reports", req)
             else:
                 state["failure"] = (req, notes)
         screen.empty()

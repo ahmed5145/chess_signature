@@ -149,8 +149,8 @@ def fetch_chesscom(user, cache, progress=None, frac_base=0.0, frac_span=1.0,
                 if not (g["platform"] == "chess.com" and g.get("_month") == key)
             ]
         for g in data.get("games", []):
-            if g.get("rules") != "chess":
-                continue  # skip chess960 / bughouse / etc.
+            if not _standard(g):
+                continue
             rec = normalize_chesscom(g, user, key)
             if rec:
                 cache["games"].append(rec)
@@ -180,8 +180,8 @@ def _fetch_chesscom_latest(user, archives, cache, max_games, progress,
             break
         # Each month lists games oldest first.
         for g in reversed(data.get("games", [])):
-            if g.get("rules") != "chess":
-                continue  # skip chess960 / bughouse / etc.
+            if not _standard(g):
+                continue
             cache["games"].append(normalize_chesscom(g, user, key))
             added += 1
             if added >= max_games:
@@ -193,6 +193,11 @@ def _fetch_chesscom_latest(user, archives, cache, max_games, progress,
         time.sleep(0.4)  # be polite
     _progress(progress, f"    {added} games read", frac_base + frac_span)
     return added
+
+
+def _standard(g):
+    """False for variants and for games that start from a set position."""
+    return g.get("rules") == "chess" and '[SetUp "1"]' not in g.get("pgn", "")
 
 
 def normalize_chesscom(g, account, month_key):
